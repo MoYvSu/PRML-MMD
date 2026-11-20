@@ -162,3 +162,24 @@ Other `dataset_tools` scripts also use paths under the project's `data` director
 - Prediction filenames must have unique stems across the selected inputs because exported labels share one directory. Duplicate stems are rejected to prevent overwriting predictions.
 - Existing disk caches are checked for seven-channel `uint8` data. Invalid caches are regenerated; delete caches manually after changing source images, since same-format caches are not checked for source freshness.
 - Run scripts from the project root on both Windows and Linux to resolve relative paths correctly.
+
+## PRML Pretrained Baseline
+
+This training entry point uses the multimodal YOLO11 model from
+[Hongyao-Chen/MMD_baseline](https://github.com/Hongyao-Chen/MMD_baseline) at commit
+`120b08d`. Use the dataset layout and environment setup above, and place the
+[COCO-pretrained YOLO11n weights](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt)
+at the project root as `yolo11n.pt`.
+
+```bash
+python train_prml_baseline.py --split-only
+python train_prml_baseline.py --epochs 50
+```
+
+The entry point uses 1,600 training and 400 validation samples from `Train2000`.
+It keeps recognizable capture groups together based on filename prefixes and
+uses the training labels to balance class and image-format coverage. The
+generated manifests live in `data/splits/grouped_80_20_s20261120/`.
+Training uses 1024-pixel input, batch size 8, and mixed precision. Logs and
+checkpoints are saved in `runs/baseline_pretrained_1024_e50/` when using the
+default run name. Pass `--name` to start a separate run.
