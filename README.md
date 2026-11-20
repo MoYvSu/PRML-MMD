@@ -24,10 +24,11 @@ python train_prml_baseline.py --split-only
 python train_prml_baseline.py --epochs 50
 ```
 
-第一条命令生成或复核固定的 **1,600 组训练、400 组验证**名单。划分会根据文件名合并可识别的拍摄序列，并兼顾类别和图像格式。第二条命令以 **1024 像素、每批 8 组、混合精度**训练。验证使用从 `Train2000` 划出的 400 组，`Test1000` 用于最终预测。
+第一条命令生成或复核固定的 **1,600 组训练、400 组验证**名单。划分会根据文件名合并可识别的拍摄序列，并兼顾类别和图像格式。第二条命令使用 [基线配置](config/train/baseline.yaml)，以 **1024 像素、每批 8 组、混合精度**训练。验证使用从 `Train2000` 划出的 400 组，`Test1000` 用于最终预测。
 
 - **验证指标**位于 `runs/baseline_pretrained_1024_e50/results.csv`。
 - **基线权重**位于 `runs/baseline_pretrained_1024_e50/weights/best.pt`。
+- **过程图及阶段权重**默认在第 1 轮、每 5 轮及末轮保存，位置见[训练产物说明](docs/training.md)。
 - **创建另一次实验**时可传 `--name` 指定新的输出目录。
 
 ## 仓库导航
@@ -35,7 +36,8 @@ python train_prml_baseline.py --epochs 50
 | 位置 | 用途 |
 | --- | --- |
 | [train_prml_baseline.py](train_prml_baseline.py) | 本项目的预训练基线入口 |
-| [prml/](prml/) | 本项目的训练与验证划分逻辑 |
+| [config/train/](config/train/) | 可复用的训练参数与留存设置 |
+| [prml/](prml/) | 验证划分、阶段权重和过程图的实现 |
 | [multimodal_config.py](multimodal_config.py) | 模型与数据配置路径、设备和参考输出位置 |
 | [train_yolo_3modal.py](train_yolo_3modal.py)、[test_yolo.py](test_yolo.py) | 参考仓库的训练和预测入口 |
 | [ultralytics/](ultralytics/) | 参考仓库使用的框架源码，包含三模态读取、融合和模型配置 |

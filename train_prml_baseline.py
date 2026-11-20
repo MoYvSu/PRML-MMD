@@ -1,8 +1,12 @@
 """Train the pretrained three-modal YOLO11n baseline on the grouped PRML split."""
 
 import argparse
+from hashlib import sha256
+import logging
 from pathlib import Path
 import re
+
+import yaml
 
 from multimodal_config import DEVICE, MODEL_CONFIG, ROOT
 from prml.data_split import SEED, prepare_split
@@ -10,14 +14,20 @@ from prml.data_split import SEED, prepare_split
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--config", type=Path, default=ROOT / "config/train/baseline.yaml", help="Training recipe YAML.")
+    parser.add_argument("--epochs", type=int, help="Override the number of epochs in the recipe.")
     parser.add_argument("--name", help="Run directory name under runs/.")
-    parser.add_argument("--weights", type=Path, default=ROOT / "yolo11n.pt", help="Local COCO-pretrained YOLO11n weights.")
+    parser.add_argument("--weights", type=Path, help="Override the local COCO-pretrained YOLO11n weights.")
     parser.add_argument("--split-only", action="store_true", help="Prepare or verify the fixed split and exit.")
     args = parser.parse_args()
-    if args.epochs < 1:
-        parser.error("--epochs must be at least 1")
-    name = args.name or f"baseline_pretrained_1024_e{args.epochs}"
+    config_path = args.config.resolve()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    training = config["training"]
+    if args.epochs is not None:
+        training["epochs"] = args.epochs
+    if training["epochs"] < 1:
+        parser.error("epochs must be at least 1")
+    name = args.name or f"baseline_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
 
@@ -25,36 +35,64 @@ def main():
     if args.split_only:
         return
 
-    weights = args.weights.resolve()
+    weights = (args.weights or ROOT / config["pretrained_weights"]).resolve()
     if not weights.is_file():
         parser.error(f"Pretrained weights are missing: {weights}")
-    runs = ROOT / "runs"
-    (runs / name).mkdir(parents=True, exist_ok=False)
+    artifacts = config["artifacts"]
+    if artifacts["interval"] < 1 or artifacts["samples"] < 0 or not 0 <= artifacts["confidence"] <= 1:
+        parser.error("artifacts require interval >= 1, samples >= 0 and confidence in [0, 1]")
 
+    run = ROOT / "runs" / name
+    run.mkdir(parents=True, exist_ok=False)
+    train_baseline(run, data, weights, training, artifacts, config_path)
+
+
+def train_baseline(run, data, weights, training, artifacts, config_path):
     import torch
-    from ultralytics import YOLO
+    from ultralytics import YOLO, __version__
+    from ultralytics.utils import GIT, LOGGER
 
-    torch.set_num_threads(4)
-    model = YOLO(str(MODEL_CONFIG))
-    model.load(str(weights))
-    model.train(
-        data=str(data),
-        epochs=args.epochs,
-        imgsz=1024,
-        batch=8,
-        workers=4,
-        device=DEVICE,
-        project=str(runs),
-        name=name,
-        exist_ok=True,
-        close_mosaic=10,
-        cache=False,
-        max_det=100,
-        plots=False,
-        amp=True,
-        seed=SEED,
-        verbose=True,
-    )
+    from prml.artifacts import TrainingArtifacts
+
+    effective = {
+        "config": str(config_path),
+        "git_commit": GIT.commit,
+        "ultralytics_version": __version__,
+        "torch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "model": str(MODEL_CONFIG),
+        "data": str(data),
+        "weights": str(weights),
+        "training": {**training, "device": DEVICE, "seed": SEED},
+        "artifacts": artifacts,
+    }
+    sources = [weights, MODEL_CONFIG, data, data.parent / "train.txt", data.parent / "val.txt"]
+    effective["sha256"] = {str(source): sha256(source.read_bytes()).hexdigest() for source in sources}
+    (run / "resolved.yaml").write_text(yaml.safe_dump(effective, sort_keys=False), encoding="utf-8")
+
+    log = logging.FileHandler(run / "train.log", encoding="utf-8")
+    LOGGER.addHandler(log)
+    try:
+        torch.set_num_threads(4)
+        model = YOLO(str(MODEL_CONFIG))
+        model.load(str(weights))
+        recorder = TrainingArtifacts(run, data, SEED, **artifacts)
+        model.add_callback("on_model_save", recorder.on_model_save)
+        model.add_callback("on_train_end", recorder.on_train_end)
+        model.train(
+            data=str(data),
+            device=DEVICE,
+            project=str(run.parent),
+            name=run.name,
+            exist_ok=True,
+            plots=False,
+            seed=SEED,
+            verbose=True,
+            **training,
+        )
+    finally:
+        LOGGER.removeHandler(log)
+        log.close()
 
 
 if __name__ == "__main__":
