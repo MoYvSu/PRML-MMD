@@ -1,4 +1,4 @@
-"""Train the pretrained three-modal YOLO11n baseline on the grouped PRML split."""
+"""Train a pretrained three-modal YOLO11 model on the grouped PRML split."""
 
 import argparse
 from hashlib import sha256
@@ -17,17 +17,21 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config/train/baseline.yaml", help="Training recipe YAML.")
     parser.add_argument("--epochs", type=int, help="Override the number of epochs in the recipe.")
     parser.add_argument("--name", help="Run directory name under runs/.")
-    parser.add_argument("--weights", type=Path, help="Override the local COCO-pretrained YOLO11n weights.")
+    parser.add_argument("--weights", type=Path, help="Override the local COCO-pretrained YOLO11 weights.")
     parser.add_argument("--split-only", action="store_true", help="Prepare or verify the fixed split and exit.")
     args = parser.parse_args()
     config_path = args.config.resolve()
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    scale = config.get("model_scale", "n")
+    if scale not in ("n", "s", "m", "l", "x"):
+        parser.error("model_scale must be one of n, s, m, l, x")
     training = config["training"]
     if args.epochs is not None:
         training["epochs"] = args.epochs
     if training["epochs"] < 1:
         parser.error("epochs must be at least 1")
-    name = args.name or f"baseline_pretrained_{training['imgsz']}_e{training['epochs']}"
+    prefix = "baseline" if scale == "n" else f"yolo11{scale}"
+    name = args.name or f"{prefix}_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
 
@@ -44,10 +48,10 @@ def main():
 
     run = ROOT / "runs" / name
     run.mkdir(parents=True, exist_ok=False)
-    train_baseline(run, data, weights, training, artifacts, config_path)
+    train_baseline(run, data, weights, training, artifacts, config_path, scale)
 
 
-def train_baseline(run, data, weights, training, artifacts, config_path):
+def train_baseline(run, data, weights, training, artifacts, config_path, scale):
     import torch
     from ultralytics import YOLO, __version__
     from ultralytics.utils import GIT, LOGGER
@@ -61,6 +65,7 @@ def train_baseline(run, data, weights, training, artifacts, config_path):
         "torch_version": str(torch.__version__),
         "cuda_version": torch.version.cuda,
         "model": str(MODEL_CONFIG),
+        "model_scale": scale,
         "data": str(data),
         "weights": str(weights),
         "training": {**training, "device": DEVICE, "seed": SEED},
@@ -74,7 +79,9 @@ def train_baseline(run, data, weights, training, artifacts, config_path):
     LOGGER.addHandler(log)
     try:
         torch.set_num_threads(4)
-        model = YOLO(str(MODEL_CONFIG))
+        # Ultralytics takes the scale from the filename and loads the shared YAML.
+        scaled_config = MODEL_CONFIG.with_stem(f"{MODEL_CONFIG.stem}{scale}")
+        model = YOLO(str(scaled_config))
         model.load(str(weights))
         recorder = TrainingArtifacts(run, data, SEED, **artifacts)
         model.add_callback("on_model_save", recorder.on_model_save)

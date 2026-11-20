@@ -1,0 +1,15 @@
+model_scale: s
+pretrained_weights: yolo11s.pt
+training:
+  epochs: 50
+  imgsz: 1024
+  batch: 8
+  workers: 4
+  close_mosaic: 10
+  cache: false
+  max_det: 100
+  amp: true
+artifacts:
+  interval: 5
+  samples: 8
+  confidence: 0.25

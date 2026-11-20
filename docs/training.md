@@ -10,6 +10,8 @@ python train_prml_baseline.py --config config/train/baseline.yaml --name baselin
 
 沿用仓库原有命令时可以省略 `--config`。`--epochs` 和 `--weights` 分别覆盖训练轮数和初始权重。每个实验使用独立名称和输出目录，已有同名目录时训练会报错。
 
+[YOLO11s 对照配置](../config/train/yolo11s.yaml)将模型大小改为 `s`，并使用对应的 `yolo11s.pt` 预训练权重。在仓库根目录准备权重后运行 `python train_prml_baseline.py --config config/train/yolo11s.yaml`。
+
 跑对照实验时，复制 YAML、修改要比较的参数，并指定不同的 `--name`。`resolved.yaml` 保存实际参数、Git 提交、运行库版本，以及模型配置、初始权重和划分名单的 SHA-256，方便复核输入是否一致。
 
 ## 每次训练保留的文件
