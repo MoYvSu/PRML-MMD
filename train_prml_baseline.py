@@ -33,9 +33,14 @@ def main():
         training["epochs"] = args.epochs
     if training["epochs"] < 1:
         parser.error("epochs must be at least 1")
+    freeze_epochs = config.get("freeze_pretrained_epochs", 0)
+    if type(freeze_epochs) is not int or not 0 <= freeze_epochs < training["epochs"]:
+        parser.error("freeze_pretrained_epochs must be a nonnegative integer smaller than epochs")
     prefix = "baseline" if scale == "n" else f"yolo11{scale}"
     if crop_probability:
         prefix += "_small_crop"
+    if freeze_epochs:
+        prefix += f"_freeze{freeze_epochs}"
     name = args.name or f"{prefix}_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
@@ -53,10 +58,12 @@ def main():
 
     run = ROOT / "runs" / name
     run.mkdir(parents=True, exist_ok=False)
-    train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability)
+    train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability, freeze_epochs)
 
 
-def train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability=0.0):
+def train_baseline(
+    run, data, weights, training, artifacts, config_path, scale, crop_probability=0.0, freeze_epochs=0
+):
     import torch
     from ultralytics import YOLO, __version__
     from ultralytics.utils import GIT, LOGGER
@@ -81,6 +88,7 @@ def train_baseline(run, data, weights, training, artifacts, config_path, scale, 
         "model_scale": scale,
         "data": str(data),
         "small_target_crop": crop_probability,
+        "freeze_pretrained_epochs": freeze_epochs,
         "weights": str(weights),
         "training": {**training, "device": DEVICE, "seed": SEED},
         "artifacts": artifacts,
@@ -96,6 +104,12 @@ def train_baseline(run, data, weights, training, artifacts, config_path, scale, 
         scaled_config = MODEL_CONFIG.with_stem(f"{MODEL_CONFIG.stem}{scale}")
         model = YOLO(str(scaled_config))
         model.load(str(weights))
+        if freeze_epochs:
+            from prml.freeze_schedule import PretrainedFreezeSchedule
+
+            schedule = PretrainedFreezeSchedule(model, freeze_epochs)
+            model.add_callback("on_train_start", schedule.on_train_start)
+            model.add_callback("on_train_epoch_start", schedule.on_train_epoch_start)
         recorder = TrainingArtifacts(run, data, SEED, **artifacts)
         model.add_callback("on_model_save", recorder.on_model_save)
         model.add_callback("on_train_end", recorder.on_train_end)
