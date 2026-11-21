@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from collections import defaultdict
 from itertools import repeat
 from multiprocessing.pool import ThreadPool
@@ -18,13 +19,14 @@ from torch.utils.data import ConcatDataset
 
 from ultralytics.utils import LOCAL_RANK, LOGGER, NUM_THREADS, TQDM, colorstr
 from ultralytics.utils.instance import Instances
-from ultralytics.utils.ops import resample_segments, segments2boxes
+from ultralytics.utils.ops import resample_segments, segments2boxes, xywh2xyxy
 from ultralytics.utils.torch_utils import TORCHVISION_0_18
 
 from .augment import (
     Compose,
     Format,
     LetterBox,
+    RandomFlip,
     RandomLoadText,
     classify_augmentations,
     classify_transforms,
@@ -316,7 +318,59 @@ class YOLO3ModalDataset(YOLODataset):
     def __init__(self, *args, data: dict | None = None, task: str = "detect", **kwargs):
         data = {} if data is None else data
         data["channels"] = 7
+        self.small_target_crop = float(data.get("small_target_crop", 0.0)) if task == "detect" else 0.0
         super().__init__(*args, data=data, task=task, **kwargs)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if self.augment and not self.rect and self.small_target_crop and random.random() < self.small_target_crop:
+            crop = self._get_small_target_crop(index)
+            if crop is not None:
+                return self.crop_transforms(crop)
+        return super().__getitem__(index)
+
+    def _get_small_target_crop(self, index: int) -> dict[str, Any] | None:
+        """Crop the native-resolution triplet around one fully visible small box."""
+        label = self.labels[index]
+        corners = xywh2xyxy(label["bboxes"]).clip(0, 1)
+        sizes = corners[:, 2:] - corners[:, :2]
+        eligible = np.flatnonzero((sizes > 0).all(axis=1) & (sizes.prod(axis=1) < 0.001))
+        if not len(eligible):
+            return None
+
+        image = self._read_and_concat_3modal(label["im_file"])
+        height, width = image.shape[:2]
+        boxes = corners * np.array([width, height, width, height], dtype=np.float32)
+        x1, y1, x2, y2 = boxes[random.choice(eligible)]
+        fraction = random.uniform(0.5, 0.75)
+        left, crop_width = self._crop_axis(x1, x2, width, fraction)
+        top, crop_height = self._crop_axis(y1, y2, height, fraction)
+
+        boxes -= np.array([left, top, left, top], dtype=np.float32)
+        boxes = np.clip(boxes, 0, np.array([crop_width, crop_height, crop_width, crop_height], dtype=np.float32))
+        visible = (boxes[:, 2:] > boxes[:, :2]).all(axis=1)
+        shape = (crop_height, crop_width)
+        cropped_label = {
+            "im_file": label["im_file"],
+            "img": image[top : top + crop_height, left : left + crop_width],
+            "ori_shape": shape,
+            "resized_shape": shape,
+            "cls": label["cls"][visible],
+            "bboxes": boxes[visible],
+            "bbox_format": "xyxy",
+            "normalized": False,
+        }
+        return self.update_labels_info(cropped_label)
+
+    @staticmethod
+    def _crop_axis(low: float, high: float, length: int, fraction: float) -> tuple[int, int]:
+        """Sample a window origin that preserves the anchor and some context."""
+        low, high = math.floor(low), math.ceil(high)
+        size = max(math.ceil(length * fraction), high - low)
+        margin = round(size * 0.1)
+        first, last = max(0, high + margin - size), min(low - margin, length - size)
+        if first > last:
+            first, last = max(0, high - size), min(low, length - size)
+        return random.randint(first, last), size
 
     def _read_and_concat_3modal(self, f_vis: str) -> np.ndarray:
         """Read the three aligned modalities using the shared loader."""
@@ -385,19 +439,27 @@ class YOLO3ModalDataset(YOLODataset):
         else:
             transforms = Compose([LetterBox(new_shape=(self.imgsz, self.imgsz), scaleup=False)])
 
-        transforms.append(
-            Format(
-                bbox_format="xywh",
-                normalize=True,
-                return_mask=self.use_segments,
-                return_keypoint=self.use_keypoints,
-                return_obb=self.use_obb,
-                batch_idx=True,
-                mask_ratio=hyp.mask_ratio,
-                mask_overlap=hyp.overlap_mask,
-                bgr=0.0,
-            )
+        format_sample = Format(
+            bbox_format="xywh",
+            normalize=True,
+            return_mask=self.use_segments,
+            return_keypoint=self.use_keypoints,
+            return_obb=self.use_obb,
+            batch_idx=True,
+            mask_ratio=hyp.mask_ratio,
+            mask_overlap=hyp.overlap_mask,
+            bgr=0.0,
         )
+        transforms.append(format_sample)
+        if self.augment and not self.rect and self.small_target_crop:
+            self.crop_transforms = Compose(
+                [
+                    LetterBox(new_shape=(self.imgsz, self.imgsz)),
+                    RandomFlip(p=hyp.flipud, direction="vertical"),
+                    RandomFlip(p=hyp.fliplr, direction="horizontal"),
+                    format_sample,
+                ]
+            )
         return transforms
 
 

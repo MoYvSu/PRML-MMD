@@ -25,12 +25,17 @@ def main():
     scale = config.get("model_scale", "n")
     if scale not in ("n", "s", "m", "l", "x"):
         parser.error("model_scale must be one of n, s, m, l, x")
+    crop_probability = config.get("small_target_crop", 0.0)
+    if type(crop_probability) not in (int, float) or not 0 <= crop_probability <= 1:
+        parser.error("small_target_crop must be a probability between 0 and 1")
     training = config["training"]
     if args.epochs is not None:
         training["epochs"] = args.epochs
     if training["epochs"] < 1:
         parser.error("epochs must be at least 1")
     prefix = "baseline" if scale == "n" else f"yolo11{scale}"
+    if crop_probability:
+        prefix += "_small_crop"
     name = args.name or f"{prefix}_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
@@ -48,15 +53,23 @@ def main():
 
     run = ROOT / "runs" / name
     run.mkdir(parents=True, exist_ok=False)
-    train_baseline(run, data, weights, training, artifacts, config_path, scale)
+    train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability)
 
 
-def train_baseline(run, data, weights, training, artifacts, config_path, scale):
+def train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability=0.0):
     import torch
     from ultralytics import YOLO, __version__
     from ultralytics.utils import GIT, LOGGER
 
     from prml.artifacts import TrainingArtifacts
+
+    sources = [weights, MODEL_CONFIG, data, data.parent / "train.txt", data.parent / "val.txt"]
+    if crop_probability:
+        dataset_config = yaml.safe_load(data.read_text(encoding="utf-8"))
+        dataset_config["small_target_crop"] = crop_probability
+        data = run / "dataset.yaml"
+        data.write_text(yaml.safe_dump(dataset_config, sort_keys=False), encoding="utf-8")
+        sources.append(data)
 
     effective = {
         "config": str(config_path),
@@ -67,11 +80,11 @@ def train_baseline(run, data, weights, training, artifacts, config_path, scale):
         "model": str(MODEL_CONFIG),
         "model_scale": scale,
         "data": str(data),
+        "small_target_crop": crop_probability,
         "weights": str(weights),
         "training": {**training, "device": DEVICE, "seed": SEED},
         "artifacts": artifacts,
     }
-    sources = [weights, MODEL_CONFIG, data, data.parent / "train.txt", data.parent / "val.txt"]
     effective["sha256"] = {str(source): sha256(source.read_bytes()).hexdigest() for source in sources}
     (run / "resolved.yaml").write_text(yaml.safe_dump(effective, sort_keys=False), encoding="utf-8")
 
