@@ -178,6 +178,8 @@ class BaseValidator:
 
             if str(self.args.data).rsplit(".", 1)[-1] in {"yaml", "yml"}:
                 self.data = check_det_dataset(self.args.data)
+                if self.data.get("channels") == 7:
+                    self.data["depth_encoding"] = model.depth_encoding
             elif self.args.task == "classify":
                 self.data = check_cls_dataset(self.args.data, split=self.args.split)
             else:

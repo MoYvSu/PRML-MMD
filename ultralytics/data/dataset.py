@@ -34,7 +34,7 @@ from .augment import (
 )
 from .base import BaseDataset
 from .converter import merge_multi_segment
-from .multimodal import read_three_modal_image
+from .multimodal import METRIC_DEPTH_ENCODING, read_three_modal_image
 from .utils import (
     HELP_URL,
     check_file_speeds,
@@ -318,6 +318,9 @@ class YOLO3ModalDataset(YOLODataset):
     def __init__(self, *args, data: dict | None = None, task: str = "detect", **kwargs):
         data = {} if data is None else data
         data["channels"] = 7
+        self.depth_encoding = data.get("depth_encoding")
+        if self.depth_encoding == METRIC_DEPTH_ENCODING:
+            self._npy_cache_suffix = f".{METRIC_DEPTH_ENCODING}.npy"
         self.small_target_crop = float(data.get("small_target_crop", 0.0)) if task == "detect" else 0.0
         super().__init__(*args, data=data, task=task, **kwargs)
 
@@ -374,7 +377,7 @@ class YOLO3ModalDataset(YOLODataset):
 
     def _read_and_concat_3modal(self, f_vis: str) -> np.ndarray:
         """Read the three aligned modalities using the shared loader."""
-        return read_three_modal_image(f_vis)
+        return read_three_modal_image(f_vis, depth_encoding=self.depth_encoding)
 
     def load_image(self, i: int, rect_mode: bool = True) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
         """Load one seven-channel multimodal image, using the cache when available."""

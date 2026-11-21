@@ -401,6 +401,7 @@ def load_inference_source(
     vid_stride: int = 1,
     buffer: bool = False,
     channels: int = 3,
+    depth_encoding: str | None = None,
 ):
     """Load an inference source for object detection and apply necessary transformations.
 
@@ -411,6 +412,7 @@ def load_inference_source(
         vid_stride (int, optional): The frame interval for video sources.
         buffer (bool, optional): Whether stream frames will be buffered.
         channels (int, optional): The number of input channels for the model.
+        depth_encoding (str, optional): Depth conversion for seven-channel image triplets.
 
     Returns:
         (Dataset): A dataset object for the specified input source with attached source_type attribute.
@@ -424,7 +426,7 @@ def load_inference_source(
     """
     # Preserve multimodal path lists instead of converting each visible image to a three-channel PIL image.
     if channels == 7 and isinstance(source, (list, tuple)) and all(isinstance(x, (str, Path)) for x in source):
-        dataset = Load3ModalImages(source, batch=batch)
+        dataset = Load3ModalImages(source, batch=batch, depth_encoding=depth_encoding)
         dataset.source_type = SourceTypes()
         return dataset
 
@@ -445,7 +447,7 @@ def load_inference_source(
     elif from_img:
         dataset = LoadPilAndNumpy(source, channels=channels)
     elif channels == 7:
-        dataset = Load3ModalImages(source, batch=batch)
+        dataset = Load3ModalImages(source, batch=batch, depth_encoding=depth_encoding)
     else:
         dataset = LoadImagesAndVideos(source, batch=batch, vid_stride=vid_stride, channels=channels)
 

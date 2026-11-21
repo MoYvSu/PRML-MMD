@@ -36,11 +36,19 @@ def main():
     freeze_epochs = config.get("freeze_pretrained_epochs", 0)
     if type(freeze_epochs) is not int or not 0 <= freeze_epochs < training["epochs"]:
         parser.error("freeze_pretrained_epochs must be a nonnegative integer smaller than epochs")
+    depth_encoding = config.get("depth_encoding")
+    if depth_encoding is not None:
+        from ultralytics.data.multimodal import METRIC_DEPTH_ENCODING
+
+        if depth_encoding != METRIC_DEPTH_ENCODING:
+            parser.error(f"depth_encoding must be {METRIC_DEPTH_ENCODING} or omitted")
     prefix = "baseline" if scale == "n" else f"yolo11{scale}"
     if crop_probability:
         prefix += "_small_crop"
     if freeze_epochs:
         prefix += f"_freeze{freeze_epochs}"
+    if depth_encoding:
+        prefix += f"_{depth_encoding}"
     name = args.name or f"{prefix}_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
@@ -58,11 +66,32 @@ def main():
 
     run = ROOT / "runs" / name
     run.mkdir(parents=True, exist_ok=False)
-    train_baseline(run, data, weights, training, artifacts, config_path, scale, crop_probability, freeze_epochs)
+    train_baseline(
+        run,
+        data,
+        weights,
+        training,
+        artifacts,
+        config_path,
+        scale,
+        crop_probability=crop_probability,
+        freeze_epochs=freeze_epochs,
+        depth_encoding=depth_encoding,
+    )
 
 
 def train_baseline(
-    run, data, weights, training, artifacts, config_path, scale, crop_probability=0.0, freeze_epochs=0
+    run,
+    data,
+    weights,
+    training,
+    artifacts,
+    config_path,
+    scale,
+    *,
+    crop_probability=0.0,
+    freeze_epochs=0,
+    depth_encoding=None,
 ):
     import torch
     from ultralytics import YOLO, __version__
@@ -71,9 +100,12 @@ def train_baseline(
     from prml.artifacts import TrainingArtifacts
 
     sources = [weights, MODEL_CONFIG, data, data.parent / "train.txt", data.parent / "val.txt"]
-    if crop_probability:
+    if crop_probability or depth_encoding is not None:
         dataset_config = yaml.safe_load(data.read_text(encoding="utf-8"))
-        dataset_config["small_target_crop"] = crop_probability
+        if crop_probability:
+            dataset_config["small_target_crop"] = crop_probability
+        if depth_encoding is not None:
+            dataset_config["depth_encoding"] = depth_encoding
         data = run / "dataset.yaml"
         data.write_text(yaml.safe_dump(dataset_config, sort_keys=False), encoding="utf-8")
         sources.append(data)
@@ -89,6 +121,7 @@ def train_baseline(
         "data": str(data),
         "small_target_crop": crop_probability,
         "freeze_pretrained_epochs": freeze_epochs,
+        "depth_encoding": depth_encoding,
         "weights": str(weights),
         "training": {**training, "device": DEVICE, "seed": SEED},
         "artifacts": artifacts,

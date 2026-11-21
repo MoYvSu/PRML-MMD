@@ -480,7 +480,7 @@ class LoadImagesAndVideos:
 class Load3ModalImages:
     """Inference loader that concatenates RGB, infrared, and depth into seven channels."""
 
-    def __init__(self, path, vid_stride=1, batch=1):
+    def __init__(self, path, vid_stride=1, batch=1, depth_encoding=None):
         if batch < 1:
             raise ValueError("Prediction batch size must be positive.")
         files = []
@@ -511,10 +511,11 @@ class Load3ModalImages:
         self.bs = batch
         self.count = 0
         self.mode = "image"
+        self.depth_encoding = depth_encoding
 
     def _read_and_concat_3modal(self, f_vis: str) -> np.ndarray:
         """Read the three aligned modalities using the shared loader."""
-        return read_three_modal_image(f_vis)
+        return read_three_modal_image(f_vis, depth_encoding=self.depth_encoding)
 
     def __iter__(self):
         self.count = 0

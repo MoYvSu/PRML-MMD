@@ -569,6 +569,8 @@ class Exporter:
             "channels": model.yaml.get("channels", 3),
             "end2end": getattr(model, "end2end", False),
         }  # model metadata
+        if depth_encoding := model.yaml.get("depth_encoding"):
+            self.metadata["depth_encoding"] = depth_encoding
         if dla is not None:
             self.metadata["dla"] = dla  # make sure `AutoBackend` uses correct dla device if it has one
         if model.task == "pose":
