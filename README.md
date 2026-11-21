@@ -31,6 +31,19 @@ python train_prml_baseline.py --epochs 50
 - **过程图及阶段权重**默认在第 1 轮、每 5 轮及末轮保存，位置见[训练产物说明](docs/training.md)。
 - **创建另一次实验**时可传 `--name` 指定新的输出目录。
 
+## 单模型局部复核
+
+[predict_prml_local_views.py](predict_prml_local_views.py) 从原图同步裁取三模态局部视野，用同一套权重复核小框。`local_scores_positions` 用局部预测修正已有框的分数和位置。
+
+准备好固定验证名单和已训练的七通道 YOLO11m 权重后，在仓库根目录运行。
+
+```bash
+python predict_prml_local_views.py validate --weights runs/yolo11m_pretrained_1024_e50/weights/best.pt
+python predict_prml_local_views.py export --weights runs/yolo11m_pretrained_1024_e50/weights/best.pt --mode local_scores_positions
+```
+
+验证对照和含 1,000 个预测 TXT 的提交包保存在 `runs/local_view/`。可以用 `--output-dir` 为不同试验指定各自的目录。
+
 ## 仓库导航
 
 | 位置 | 用途 |
