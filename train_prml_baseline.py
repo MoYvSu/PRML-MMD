@@ -42,6 +42,13 @@ def main():
 
         if depth_encoding != METRIC_DEPTH_ENCODING:
             parser.error(f"depth_encoding must be {METRIC_DEPTH_ENCODING} or omitted")
+    rare_classes = config.get("rare_repeat_classes", [])
+    if (
+        not isinstance(rare_classes, list)
+        or any(type(category) is not int or category < 0 for category in rare_classes)
+        or len(set(rare_classes)) != len(rare_classes)
+    ):
+        parser.error("rare_repeat_classes must be a list of distinct nonnegative class IDs")
     prefix = "baseline" if scale == "n" else f"yolo11{scale}"
     if crop_probability:
         prefix += "_small_crop"
@@ -49,6 +56,8 @@ def main():
         prefix += f"_freeze{freeze_epochs}"
     if depth_encoding:
         prefix += f"_{depth_encoding}"
+    if rare_classes:
+        prefix += "_rare_repeat"
     name = args.name or f"{prefix}_pretrained_{training['imgsz']}_e{training['epochs']}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
         parser.error("--name must be a single run directory name")
@@ -77,6 +86,7 @@ def main():
         crop_probability=crop_probability,
         freeze_epochs=freeze_epochs,
         depth_encoding=depth_encoding,
+        rare_classes=rare_classes,
     )
 
 
@@ -92,6 +102,7 @@ def train_baseline(
     crop_probability=0.0,
     freeze_epochs=0,
     depth_encoding=None,
+    rare_classes=(),
 ):
     import torch
     from ultralytics import YOLO, __version__
@@ -100,12 +111,14 @@ def train_baseline(
     from prml.artifacts import TrainingArtifacts
 
     sources = [weights, MODEL_CONFIG, data, data.parent / "train.txt", data.parent / "val.txt"]
-    if crop_probability or depth_encoding is not None:
+    if crop_probability or depth_encoding is not None or rare_classes:
         dataset_config = yaml.safe_load(data.read_text(encoding="utf-8"))
         if crop_probability:
             dataset_config["small_target_crop"] = crop_probability
         if depth_encoding is not None:
             dataset_config["depth_encoding"] = depth_encoding
+        if rare_classes:
+            dataset_config["rare_repeat_classes"] = list(rare_classes)
         data = run / "dataset.yaml"
         data.write_text(yaml.safe_dump(dataset_config, sort_keys=False), encoding="utf-8")
         sources.append(data)
@@ -122,6 +135,7 @@ def train_baseline(
         "small_target_crop": crop_probability,
         "freeze_pretrained_epochs": freeze_epochs,
         "depth_encoding": depth_encoding,
+        "rare_repeat_classes": list(rare_classes),
         "weights": str(weights),
         "training": {**training, "device": DEVICE, "seed": SEED},
         "artifacts": artifacts,
@@ -146,7 +160,13 @@ def train_baseline(
         recorder = TrainingArtifacts(run, data, SEED, **artifacts)
         model.add_callback("on_model_save", recorder.on_model_save)
         model.add_callback("on_train_end", recorder.on_train_end)
+        trainer_class = None
+        if rare_classes:
+            from prml.rare_sampling import RareRepeatTrainer
+
+            trainer_class = RareRepeatTrainer
         model.train(
+            trainer=trainer_class,
             data=str(data),
             device=DEVICE,
             project=str(run.parent),

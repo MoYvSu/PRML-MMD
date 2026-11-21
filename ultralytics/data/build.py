@@ -113,6 +113,20 @@ class _RepeatSampler:
             yield from iter(self.sampler)
 
 
+class EpochDataLoader(dataloader.DataLoader):
+    """Read one explicit sampler plan per epoch, reusing workers between epochs."""
+
+    def __iter__(self):
+        # The trainer may create an iterator before selecting its progress wrapper.
+        yield from super().__iter__()
+
+    def reset(self):
+        """Restart workers after a training-time change to dataset transforms."""
+        if self._iterator is not None:
+            self._iterator._shutdown_workers()
+            self._iterator = None
+
+
 class ContiguousDistributedSampler(torch.utils.data.Sampler):
     """Distributed sampler that assigns contiguous batch-aligned chunks of the dataset to each GPU.
 
@@ -298,8 +312,9 @@ def build_dataloader(
     rank: int = -1,
     drop_last: bool = False,
     pin_memory: bool = True,
-) -> InfiniteDataLoader:
-    """Create and return an InfiniteDataLoader for training or validation.
+    sampler: torch.utils.data.Sampler | None = None,
+) -> InfiniteDataLoader | EpochDataLoader:
+    """Build a dataloader for training or validation.
 
     Args:
         dataset (Dataset): Dataset to load data from.
@@ -309,6 +324,7 @@ def build_dataloader(
         rank (int, optional): Process rank in distributed training. -1 for single-GPU training.
         drop_last (bool, optional): Whether to drop the last incomplete batch.
         pin_memory (bool, optional): Whether to use pinned memory for dataloader.
+        sampler (Sampler, optional): An explicit epoch sampler for single-GPU training.
 
     Returns:
         (InfiniteDataLoader): A dataloader that can be used for training or validation.
@@ -321,16 +337,15 @@ def build_dataloader(
     batch = min(batch, len(dataset))
     nd = torch.cuda.device_count()  # number of CUDA devices
     nw = min(os.cpu_count() // max(nd, 1), workers)  # number of workers
-    sampler = (
-        None
-        if rank == -1
-        else distributed.DistributedSampler(dataset, shuffle=shuffle)
-        if shuffle
-        else ContiguousDistributedSampler(dataset)
-    )
+    explicit_sampler = sampler is not None
+    if explicit_sampler and rank != -1:
+        raise ValueError("Explicit epoch sampling requires single-GPU training.")
+    if not explicit_sampler and rank != -1:
+        sampler = distributed.DistributedSampler(dataset, shuffle=True) if shuffle else ContiguousDistributedSampler(dataset)
     generator = torch.Generator()
     generator.manual_seed(6148914691236517205 + RANK)
-    return InfiniteDataLoader(
+    loader = EpochDataLoader if explicit_sampler else InfiniteDataLoader
+    return loader(
         dataset=dataset,
         batch_size=batch,
         shuffle=shuffle and sampler is None,
@@ -338,6 +353,7 @@ def build_dataloader(
         sampler=sampler,
         prefetch_factor=4 if nw > 0 else None,  # increase over default 2
         pin_memory=nd > 0 and pin_memory,
+        persistent_workers=explicit_sampler and nw > 0,
         collate_fn=getattr(dataset, "collate_fn", None),
         worker_init_fn=seed_worker,
         generator=generator,
