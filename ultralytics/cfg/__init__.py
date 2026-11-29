@@ -187,6 +187,7 @@ CFG_FRACTION_KEYS = frozenset(
         "iou",
         "fraction",
         "multi_scale",
+        "prml_far_background_weight",
     }
 )
 CFG_INT_KEYS = frozenset(

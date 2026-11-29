@@ -300,6 +300,18 @@ def export(args):
     mode = args.mode or evidence["ranked_candidates"][0]
     if mode not in evidence["ranked_candidates"]:
         raise ValueError(f"Mode {mode} is missing from the validation results.")
+    report = write_prediction_archive(args, mode)
+    report.update(
+        validation_sha256=evidence["validation_sha256"],
+        validation=evidence["validation"][mode],
+        baseline_validation=evidence["validation"]["full_1024"],
+    )
+    write_export_report(args, report)
+
+
+def write_prediction_archive(args, mode):
+    """Write the competition archive for an explicitly selected inference mode."""
+    checkpoint_sha256 = digest(args.weights)
     all_images = {p.name for p in args.test_dir.iterdir() if p.suffix.lower() in (".jpg", ".png")}
     for modality in ("infrared", "depth"):
         assert all_images == {p.name for p in (args.test_dir.parent / modality).iterdir() if p.suffix.lower() in (".jpg", ".png")}
@@ -333,11 +345,11 @@ def export(args):
     assert expected == written
     with ZipFile(staged) as archive:
         assert set(archive.namelist()) == expected and len(archive.namelist()) == 1000 and archive.testzip() is None
+    if digest(args.weights) != checkpoint_sha256:
+        raise ValueError("Checkpoint changed during inference.")
     staged.replace(destination)
     export_report = {
-        "candidate": mode, "checkpoint_sha256": evidence["checkpoint_sha256"],
-        "validation_sha256": evidence["validation_sha256"],
-        "validation": evidence["validation"][mode], "baseline_validation": evidence["validation"]["full_1024"],
+        "candidate": mode, "checkpoint_sha256": checkpoint_sha256,
         "options": OPTIONS, "local_rules": RULES if mode in LOCAL_MODES else None,
         "files": len(written), "empty_files": empties, "images_at_box_cap": at_cap,
         "boxes": sum(class_counts.values()), "category_box_counts": dict(sorted(class_counts.items())),
@@ -346,24 +358,32 @@ def export(args):
     }
     if mode == "full_1280":
         export_report["options"] = {**OPTIONS, "imgsz": 1280}
-    (args.output_dir / "export.json").write_text(json.dumps(export_report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(export_report, indent=2), flush=True)
+    return export_report
+
+
+def write_export_report(args, report):
+    (args.output_dir / "export.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("smoke", "validate", "export"))
+    parser.add_argument("stage", choices=("smoke", "validate", "export", "export-direct"))
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="Trained seven-channel YOLO checkpoint.")
     parser.add_argument("--validation-list", type=Path, default=DEFAULT_VALIDATION, help="Labeled image manifest.")
     parser.add_argument("--test-dir", type=Path, default=DEFAULT_TEST, help="Visible image directory for Test1000.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT, help="Directory for validation and export files.")
     parser.add_argument("--mode", choices=MODES[1:], help="Export mode. Defaults to the best validated candidate.")
     args = parser.parse_args()
+    if args.stage == "export-direct" and args.mode is None:
+        parser.error("export-direct requires an explicit --mode.")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
     cv2.setNumThreads(1)
     if args.stage == "export":
         export(args)
+    elif args.stage == "export-direct":
+        write_export_report(args, write_prediction_archive(args, args.mode))
     else:
         validate(args)
 

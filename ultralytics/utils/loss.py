@@ -341,6 +341,7 @@ class v8DetectionLoss:
         m = model.model[-1]  # Detect() module
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         self.hyp = h
+        self.far_background_weight = getattr(h, "prml_far_background_weight", 1.0)
         self.stride = m.stride  # model strides
         self.nc = m.nc  # number of classes
         self.no = m.nc + m.reg_max * 4
@@ -422,7 +423,19 @@ class v8DetectionLoss:
         target_scores_sum = max(target_scores.sum(), 1)
 
         # Cls loss
-        loss[1] = self.bce(pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
+        cls_loss = self.bce(pred_scores, target_scores.to(dtype))
+        if self.far_background_weight < 1.0:
+            # Expand each labeled box to 1.5 times its width and height in input-image coordinates.
+            padding = (gt_bboxes[..., 2:] - gt_bboxes[..., :2]) * 0.25
+            lower = gt_bboxes[..., :2] - padding
+            upper = gt_bboxes[..., 2:] + padding
+            anchor_x, anchor_y = (anchor_points * stride_tensor).unbind(-1)
+            inside_x = (anchor_x >= lower[..., :1]) & (anchor_x <= upper[..., :1])
+            inside_y = (anchor_y >= lower[..., 1:]) & (anchor_y <= upper[..., 1:])
+            near_label = (inside_x & inside_y & mask_gt.bool()).any(dim=1)
+            weight = torch.where(fg_mask | near_label, 1.0, self.far_background_weight)
+            cls_loss = cls_loss * weight.unsqueeze(-1)
+        loss[1] = cls_loss.sum() / target_scores_sum
 
         # Bbox loss
         if fg_mask.sum():
