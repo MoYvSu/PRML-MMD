@@ -45,13 +45,13 @@ python predict_prml_local_views.py export-direct --weights runs/yolo11m_pretrain
 
 该目录保存含 1,000 个预测 TXT 的 `results.zip` 和导出记录 `export.json`。需要先做本地验证对照时，使用相同的 `--weights` 和 `--output-dir` 先运行 `validate`，再用 `export` 导出。
 
-## D-FINE-XLarge 基线（RGB 单模型）
+## D-FINE-XLarge 基线（RGB 与三模态 Mid-Fusion 单模型）
 
-[train_prml_dfine.py](train_prml_dfine.py) 基于 Objects365 + COCO 预训练的 `D-FINE-XLarge`（本地权重放在 `../weights/dfine-xlarge-obj2coco`），以 16:9 原比例 `704×1280` 在相同的 1,600/400 固定划分上训练与导出：
+[train_prml_dfine.py](train_prml_dfine.py) 为纯 RGB 单模型入口；[train_prml_dfine_3modal.py](train_prml_dfine_3modal.py) 基于 [prml/multimodal_dfine.py](prml/multimodal_dfine.py) 实现统一三模态单模型（`midfusion` 架构拷贝预训练 IR 浅中层权重，搭配双通道物理深度与 stride-8 Zero-Conv 门控注入，支持 16:9 多尺度、`.jpg` 采样加权、全量训练、SWA 及 3×3 局部视野导出）：
 
 ```bash
-python train_prml_dfine.py train --name 20261129_dfine_x_rgb_probe
-python train_prml_dfine.py export --checkpoint runs/20261129_dfine_x_rgb_probe/weights/best.pt --output-dir runs/20261129_dfine_x_rgb_probe/submission/full_704x1280
+python train_prml_dfine_3modal.py train --name 20261130_dfine_x_midfusion_full --arch midfusion --full-data --jpg-weight 2 --multi-scale --epochs 16 --swa-epochs 4 --batch 6
+python train_prml_dfine_3modal.py export --checkpoint runs/20261130_dfine_x_midfusion_full/weights/swa.pt --arch midfusion --local-config config/infer/local_g3_42x45.json --output-dir runs/20261130_dfine_x_midfusion_full/submission/swa_local_g3_42x45
 ```
 
 ## 仓库导航
@@ -59,7 +59,9 @@ python train_prml_dfine.py export --checkpoint runs/20261129_dfine_x_rgb_probe/w
 | 位置 | 用途 |
 | --- | --- |
 | [train_prml_baseline.py](train_prml_baseline.py) | 三模态 YOLO11 预训练基线入口 |
-| [train_prml_dfine.py](train_prml_dfine.py) | D-FINE-XLarge 单模型训练与提交导出入口 |
+| [train_prml_dfine.py](train_prml_dfine.py) | D-FINE-XLarge 纯 RGB 单模型入口 |
+| [train_prml_dfine_3modal.py](train_prml_dfine_3modal.py) | 统一三模态 D-FINE-XLarge（`midfusion` / `zeroconv`）训练与局部视野导出入口 |
+| [config/infer/local_g3_42x45.json](config/infer/local_g3_42x45.json) | 3×3 局部视野复核推理配置 |
 | [config/train/](config/train/) | 可复用的训练参数与留存设置 |
 | [prml/](prml/) | 验证划分、阶段权重和过程图的实现 |
 | [multimodal_config.py](multimodal_config.py) | 模型与数据配置路径、设备和参考输出位置 |
