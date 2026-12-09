@@ -64,12 +64,36 @@ COCO_WARM_MAP = {
     8: [9],
 }
 
+# Full 12/12 semantic mapping from Objects365-366 (0='None', 1..365=categories) to PRML-12.
+OBJ365_WARM_MAP = {
+    0: [1],                                      # person -> Person
+    1: [22, 73],                                 # boat -> Boat, Sailboat
+    2: [57, 79, 93, 97, 100, 137, 140, 241],     # animal -> Bird, Horse, Dog, Cow, Sheep, Duck, Cat, Deer
+    3: [3, 25, 48],                              # seat -> Chair, Bench, Stool
+    4: [90, 128, 268, 306],                      # sign -> Traffic/Stop/Speed Limit/Crosswalk Sign
+    5: [47],                                     # bicycle -> Bicycle
+    6: [6, 127],                                 # car -> Car, Sports Car
+    7: [119, 157, 166, 178, 207, 240, 248],      # ball -> Soccer, Other Balls, Baseball, Basketball, etc.
+    8: [7, 12, 41],                              # light -> Lamp, Street Lights, Traffic Light
+    9: [45],                                     # garbage can -> Trash bin Can
+    10: [115, 264],                              # uav -> Airplane, Helicopter
+    11: [184],                                   # tricycle -> Tricycle
+}
+
 MULTI_SCALE_HW = [
     (640, 1152),
     (704, 1280),
     (768, 1376),
     (800, 1440),
 ]
+
+
+def select_warm_map(weights_dir: Path) -> dict:
+    cfg = json.loads((weights_dir / "config.json").read_text(encoding="utf-8"))
+    n_labels = len(cfg.get("id2label", {}))
+    if n_labels >= 365:
+        return OBJ365_WARM_MAP
+    return COCO_WARM_MAP
 
 VALIDATOR_STUB = type("MatchSettings", (), {"iouv": torch.linspace(0.5, 0.95, 10)})()
 
@@ -85,7 +109,38 @@ def seed_everything(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def load_yolo_labels(img_path: Path, label_dir: Path | None = None):
+def _dedup_gt_same_class(cls: np.ndarray, xyxy: np.ndarray, iou_thr: float):
+    if iou_thr <= 0.0 or len(cls) <= 1:
+        return cls, xyxy
+    areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
+    order = np.argsort(-areas, kind="stable")
+    keep = []
+    for idx in order:
+        c = cls[idx]
+        b = xyxy[idx]
+        dup = False
+        for ki in keep:
+            if cls[ki] != c:
+                continue
+            kb = xyxy[ki]
+            ix1 = max(b[0], kb[0])
+            iy1 = max(b[1], kb[1])
+            ix2 = min(b[2], kb[2])
+            iy2 = min(b[3], kb[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                continue
+            union = areas[idx] + areas[ki] - inter
+            if union > 0.0 and (inter / union) >= iou_thr:
+                dup = True
+                break
+        if not dup:
+            keep.append(idx)
+    keep.sort()
+    return cls[keep], xyxy[keep]
+
+
+def load_yolo_labels(img_path: Path, label_dir: Path | None = None, dedup_iou: float = 0.0):
     lbl = (label_dir / f"{img_path.stem}.txt") if label_dir is not None else (img_path.parent.parent / "labels" / f"{img_path.stem}.txt")
     if not lbl.exists():
         return np.zeros((0,), dtype=np.int64), np.zeros((0, 4), dtype=np.float32)
@@ -100,7 +155,11 @@ def load_yolo_labels(img_path: Path, label_dir: Path | None = None):
     x2 = np.clip(cxcywh[:, 0] + cxcywh[:, 2] / 2, 0.0, 1.0)
     y2 = np.clip(cxcywh[:, 1] + cxcywh[:, 3] / 2, 0.0, 1.0)
     valid = (x2 - x1 > 1e-4) & (y2 - y1 > 1e-4)
-    return cls[valid], np.stack([x1[valid], y1[valid], x2[valid], y2[valid]], axis=1)
+    cls_v = cls[valid]
+    xyxy_v = np.stack([x1[valid], y1[valid], x2[valid], y2[valid]], axis=1)
+    if dedup_iou > 0.0:
+        cls_v, xyxy_v = _dedup_gt_same_class(cls_v, xyxy_v, dedup_iou)
+    return cls_v, xyxy_v
 
 
 def sync_random_crop(rgb, ir, depth_2ch, cls, xyxy, min_scale=0.60):
@@ -134,6 +193,309 @@ def sync_random_crop(rgb, ir, depth_2ch, cls, xyxy, min_scale=0.60):
     return rgb, ir, depth_2ch, cls, xyxy
 
 
+def sync_target_zoom_crop(
+    rgb,
+    ir,
+    depth_2ch,
+    cls,
+    xyxy,
+    min_scale: float = 0.42,
+    max_scale: float = 0.65,
+    focus_classes: tuple[int, ...] = (4, 7, 8, 10, 11),
+    small_area_thr: float = 0.008,
+):
+    """Inference-matched local zoom crop (42%..65%) anchored around weak/small targets."""
+    h, w = rgb.shape[:2]
+    if len(cls) == 0:
+        return rgb, ir, depth_2ch, cls, xyxy
+    areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
+    focus_mask = np.isin(cls, focus_classes) | (areas < small_area_thr)
+    focus_idx = np.flatnonzero(focus_mask)
+    px = xyxy * np.array([w, h, w, h], dtype=np.float32)
+    orig_area = np.maximum((px[:, 2] - px[:, 0]) * (px[:, 3] - px[:, 1]), 1.0)
+
+    for _ in range(8):
+        scale = random.uniform(min_scale, max_scale)
+        ch, cw = int(round(h * scale)), int(round(w * scale))
+        if len(focus_idx) > 0 and random.random() < 0.85:
+            ai = int(random.choice(focus_idx))
+        else:
+            ai = random.randrange(len(cls))
+        ax1, ay1, ax2, ay2 = px[ai]
+        acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+        # Keep anchor comfortably inside crop with random offset (never always dead-center).
+        margin_x = min(0.12 * cw, max(4.0, 0.5 * (ax2 - ax1)))
+        margin_y = min(0.12 * ch, max(4.0, 0.5 * (ay2 - ay1)))
+        lo_x = max(0, int(round(acx - cw + margin_x)))
+        hi_x = min(max(0, w - cw), int(round(acx - margin_x)))
+        lo_y = max(0, int(round(acy - ch + margin_y)))
+        hi_y = min(max(0, h - ch), int(round(acy - margin_y)))
+        x0 = random.randint(lo_x, hi_x) if lo_x <= hi_x else max(0, min(w - cw, int(round(acx - cw * 0.5))))
+        y0 = random.randint(lo_y, hi_y) if lo_y <= hi_y else max(0, min(h - ch, int(round(acy - ch * 0.5))))
+        x1, y1 = x0 + cw, y0 + ch
+
+        nx1 = np.clip(px[:, 0], x0, x1) - x0
+        ny1 = np.clip(px[:, 1], y0, y1) - y0
+        nx2 = np.clip(px[:, 2], x0, x1) - x0
+        ny2 = np.clip(px[:, 3], y0, y1) - y0
+        nw = np.maximum(0.0, nx2 - nx1)
+        nh = np.maximum(0.0, ny2 - ny1)
+        keep = (nw >= 4.0) & (nh >= 4.0) & ((nw * nh) / orig_area >= 0.35)
+        if keep.any():
+            out_xyxy = np.stack([nx1[keep] / cw, ny1[keep] / ch, nx2[keep] / cw, ny2[keep] / ch], axis=1)
+            return (
+                rgb[y0:y1, x0:x1],
+                ir[y0:y1, x0:x1],
+                depth_2ch[y0:y1, x0:x1],
+                cls[keep],
+                np.clip(out_xyxy, 0.0, 1.0),
+            )
+    return sync_random_crop(rgb, ir, depth_2ch, cls, xyxy, min_scale=0.60)
+
+
+class ThreeModalCopyPasteBank:
+    """Domain-pure synchronized (RGB, IR, Depth) cutout bank for starved macro-mAP classes.
+
+    - Strictly separates .png (1080p) and .jpg (360p) cutouts so sensor domains never mix.
+    - Focuses on truly starved/low-AP foreground classes:
+      .png -> tricycle (11), ball (7), png-uav (10); .jpg -> uav (10).
+    - Feathers only the outer context margin (keeping the object crisp at alpha=1.0),
+      copies sharp binary depth masks without edge bleeding, respects vertical scene priors,
+      avoids the ~12% black left/right IR borders, and rejects overlaps with existing GT.
+    """
+
+    PNG_CLASS_WEIGHTS = ((11, 0.40), (7, 0.35), (10, 0.25))
+    JPG_CLASS_WEIGHTS = ((10, 1.00),)
+    VERT_PRIORS = {
+        10: (0.08, 0.55),  # uav: upper sky / mid-air
+        11: (0.48, 0.88),  # tricycle: ground / road plane
+        7: (0.25, 0.90),   # ball: ground / mid-frame
+    }
+
+    def __init__(self, items: list[tuple[Path, Path | None]], dedup_iou: float = 0.0, include_raw_int: bool = False):
+        self.png_bank: dict[int, list[dict]] = {11: [], 7: [], 10: []}
+        self.jpg_bank: dict[int, list[dict]] = {10: []}
+        seen: set[Path] = set()
+        for p, label_dir in items:
+            if p in seen:
+                continue
+            seen.add(p)
+            is_jpg = p.suffix.lower() == ".jpg"
+            target_cls = set(self.jpg_bank.keys()) if is_jpg else set(self.png_bank.keys())
+            cls, xyxy = load_yolo_labels(p, label_dir=label_dir, dedup_iou=dedup_iou)
+            if len(cls) == 0 or not any(int(c) in target_cls for c in cls):
+                continue
+            rgb, ir, depth_ch = read_three_modal_arrays(p, include_raw_int=include_raw_int)
+            h, w = rgb.shape[:2]
+            min_px = 8.0 if is_jpg else 10.0
+            for c, b in zip(cls, xyxy):
+                ci = int(c)
+                if ci not in target_cls:
+                    continue
+                # Skip heavily truncated border instances.
+                if b[0] < 0.008 or b[1] < 0.008 or b[2] > 0.992 or b[3] > 0.992:
+                    continue
+                bx1 = int(round(float(b[0]) * w))
+                by1 = int(round(float(b[1]) * h))
+                bx2 = int(round(float(b[2]) * w))
+                by2 = int(round(float(b[3]) * h))
+                bw, bh = bx2 - bx1, by2 - by1
+                if bw < min_px or bh < min_px:
+                    continue
+                pad = max(3, min(14, int(round(0.08 * min(bw, bh)))))
+                px1 = max(0, bx1 - pad)
+                py1 = max(0, by1 - pad)
+                px2 = min(w, bx2 + pad)
+                py2 = min(h, by2 + pad)
+                entry = {
+                    "cls": ci,
+                    "rgb": np.ascontiguousarray(rgb[py1:py2, px1:px2]),
+                    "ir": np.ascontiguousarray(ir[py1:py2, px1:px2]),
+                    "depth": np.ascontiguousarray(depth_ch[py1:py2, px1:px2]),
+                    "inner": (bx1 - px1, by1 - py1, bx2 - px1, by2 - py1),
+                }
+                if is_jpg:
+                    self.jpg_bank[ci].append(entry)
+                else:
+                    self.png_bank[ci].append(entry)
+
+    def summary(self) -> str:
+        png_s = ", ".join(f"{CLASS_NAMES[c]}={len(v)}" for c, v in self.png_bank.items())
+        jpg_s = ", ".join(f"{CLASS_NAMES[c]}={len(v)}" for c, v in self.jpg_bank.items())
+        return f"CopyPasteBank(png: {png_s} | jpg: {jpg_s})"
+
+    @staticmethod
+    def _make_feather_alpha(
+        ph: int, pw: int, ix1: int, iy1: int, ix2: int, iy2: int, soft_corners: bool = False
+    ) -> np.ndarray:
+        """1.0 inside the tight object box, smoothly ramping to 0.0 across outer pad margin.
+
+        For compact objects like ball/uav (soft_corners=True), also gently round the 4 outer corners
+        beyond normalized radius 0.85 so rectangular background corners never form hard sticker edges.
+        """
+        ax = np.ones(pw, dtype=np.float32)
+        ay = np.ones(ph, dtype=np.float32)
+        if ix1 > 0:
+            ax[:ix1] = np.linspace(0.0, 1.0, ix1, endpoint=False, dtype=np.float32)
+        if ix2 < pw:
+            ax[ix2:] = np.linspace(1.0, 0.0, pw - ix2, endpoint=False, dtype=np.float32)
+        if iy1 > 0:
+            ay[:iy1] = np.linspace(0.0, 1.0, iy1, endpoint=False, dtype=np.float32)
+        if iy2 < ph:
+            ay[iy2:] = np.linspace(1.0, 0.0, ph - iy2, endpoint=False, dtype=np.float32)
+        alpha = (ay[:, None] * ax[None, :]).astype(np.float32)
+        if soft_corners:
+            cx = 0.5 * (ix1 + ix2)
+            cy = 0.5 * (iy1 + iy2)
+            rx = max(2.0, 0.5 * (ix2 - ix1))
+            ry = max(2.0, 0.5 * (iy2 - iy1))
+            yy, xx = np.ogrid[:ph, :pw]
+            r = np.sqrt(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2).astype(np.float32)
+            # 1.0 inside r <= 0.85, linear ramp to 0.0 by r = 1.25 (preserves full ball/drone + rotors).
+            radial = np.clip((1.25 - r) / 0.40, 0.0, 1.0).astype(np.float32)
+            alpha = alpha * radial
+        return alpha
+
+    def _sample_entry(self, is_jpg: bool):
+        bank = self.jpg_bank if is_jpg else self.png_bank
+        weights = self.JPG_CLASS_WEIGHTS if is_jpg else self.PNG_CLASS_WEIGHTS
+        avail = [(c, wt) for c, wt in weights if len(bank.get(c, ())) > 0]
+        if not avail:
+            return None
+        total = sum(wt for _, wt in avail)
+        r = random.uniform(0.0, total)
+        acc = 0.0
+        chosen = avail[-1][0]
+        for c, wt in avail:
+            acc += wt
+            if r <= acc:
+                chosen = c
+                break
+        return random.choice(bank[chosen])
+
+    def apply(self, is_jpg: bool, rgb: np.ndarray, ir: np.ndarray, depth_ch: np.ndarray, cls: np.ndarray, xyxy: np.ndarray):
+        h, w = rgb.shape[:2]
+        n_paste = 1 if is_jpg else random.choice((1, 2))
+        cur_cls = list(cls.tolist())
+        cur_boxes = [b.copy() for b in xyxy]
+        copied = False
+
+        for _ in range(n_paste):
+            entry = self._sample_entry(is_jpg)
+            if entry is None:
+                break
+            p_rgb = entry["rgb"]
+            p_ir = entry["ir"]
+            p_d = entry["depth"]
+            ix1, iy1, ix2, iy2 = entry["inner"]
+            ph0, pw0 = p_rgb.shape[:2]
+
+            scale = random.uniform(0.85, 1.15)
+            max_scale = min((0.70 * w) / max(1, pw0), (0.70 * h) / max(1, ph0))
+            scale = min(scale, max_scale)
+            pw = max(6, int(round(pw0 * scale)))
+            ph = max(6, int(round(ph0 * scale)))
+            if pw >= w - 4 or ph >= h - 4:
+                continue
+
+            sx = pw / float(pw0)
+            sy = ph / float(ph0)
+            ix1_s = int(round(ix1 * sx))
+            iy1_s = int(round(iy1 * sy))
+            ix2_s = max(ix1_s + 2, min(pw, int(round(ix2 * sx))))
+            iy2_s = max(iy1_s + 2, min(ph, int(round(iy2 * sy))))
+
+            p_rgb_s = cv2.resize(p_rgb, (pw, ph), interpolation=cv2.INTER_LINEAR)
+            p_ir_s = cv2.resize(p_ir, (pw, ph), interpolation=cv2.INTER_LINEAR)
+            m_s = cv2.resize(p_d[:, :, 0], (pw, ph), interpolation=cv2.INTER_NEAREST)
+            d_s = cv2.resize(p_d[:, :, 1], (pw, ph), interpolation=cv2.INTER_LINEAR) * (m_s > 0.5)
+            if p_d.shape[2] >= 3:
+                di_s = cv2.resize(p_d[:, :, 2], (pw, ph), interpolation=cv2.INTER_NEAREST) * (m_s > 0.5)
+                p_d_s = np.stack([m_s, d_s, di_s], axis=-1).astype(np.float32)
+            else:
+                p_d_s = np.stack([m_s, d_s], axis=-1).astype(np.float32)
+
+            if random.random() < 0.50:
+                p_rgb_s = np.ascontiguousarray(p_rgb_s[:, ::-1])
+                p_ir_s = np.ascontiguousarray(p_ir_s[:, ::-1])
+                p_d_s = np.ascontiguousarray(p_d_s[:, ::-1])
+                ix1_s, ix2_s = pw - ix2_s, pw - ix1_s
+
+            vy_lo, vy_hi = self.VERT_PRIORS.get(entry["cls"], (0.20, 0.85))
+            # Avoid ~12% black left/right IR borders on both .png and .jpg.
+            x_min = max(0, int(round(0.13 * w)) - pw // 2)
+            x_max = min(w - pw, int(round(0.87 * w)) - pw // 2)
+            y_min = max(0, int(round(vy_lo * h)) - ph // 2)
+            y_max = min(h - ph, int(round(vy_hi * h)) - ph // 2)
+            if x_min > x_max:
+                x_min, x_max = 0, w - pw
+            if y_min > y_max:
+                y_min, y_max = 0, h - ph
+
+            placed = False
+            for _ in range(20):
+                px0 = random.randint(x_min, x_max)
+                py0 = random.randint(y_min, y_max)
+                nb = np.array(
+                    [(px0 + ix1_s) / w, (py0 + iy1_s) / h, (px0 + ix2_s) / w, (py0 + iy2_s) / h],
+                    dtype=np.float32,
+                )
+                na = float((nb[2] - nb[0]) * (nb[3] - nb[1]))
+                if na <= 1e-6:
+                    continue
+                overlap = False
+                for eb in cur_boxes:
+                    xx1 = max(float(nb[0]), float(eb[0]))
+                    yy1 = max(float(nb[1]), float(eb[1]))
+                    xx2 = min(float(nb[2]), float(eb[2]))
+                    yy2 = min(float(nb[3]), float(eb[3]))
+                    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+                    if inter <= 0.0:
+                        continue
+                    ea = float((eb[2] - eb[0]) * (eb[3] - eb[1]))
+                    union = na + ea - inter
+                    if (union > 0.0 and inter / union > 0.05) or (inter / max(1e-6, min(na, ea)) > 0.15):
+                        overlap = True
+                        break
+                if not overlap:
+                    if not copied:
+                        rgb = rgb.copy()
+                        ir = ir.copy()
+                        depth_ch = depth_ch.copy()
+                        copied = True
+                    alpha = self._make_feather_alpha(
+                        ph, pw, ix1_s, iy1_s, ix2_s, iy2_s, soft_corners=(entry["cls"] in (7, 10))
+                    )
+                    a3 = alpha[:, :, None]
+                    rgb[py0 : py0 + ph, px0 : px0 + pw] = np.clip(
+                        a3 * p_rgb_s.astype(np.float32) + (1.0 - a3) * rgb[py0 : py0 + ph, px0 : px0 + pw].astype(np.float32),
+                        0.0,
+                        255.0,
+                    ).astype(np.uint8)
+                    # Do not overwrite destination IR with black perspective-warped IR dead zones from source edges.
+                    ir_valid = (p_ir_s.max(axis=2, keepdims=True) > 4).astype(np.float32)
+                    a3_ir = a3 * ir_valid
+                    ir[py0 : py0 + ph, px0 : px0 + pw] = np.clip(
+                        a3_ir * p_ir_s.astype(np.float32) + (1.0 - a3_ir) * ir[py0 : py0 + ph, px0 : px0 + pw].astype(np.float32),
+                        0.0,
+                        255.0,
+                    ).astype(np.uint8)
+                    hard = alpha > 0.5
+                    dst_d = depth_ch[py0 : py0 + ph, px0 : px0 + pw]
+                    dst_d[hard] = p_d_s[hard]
+                    cur_cls.append(entry["cls"])
+                    cur_boxes.append(nb)
+                    placed = True
+                    break
+            if not placed:
+                continue
+
+        if copied:
+            cls = np.asarray(cur_cls, dtype=np.int64)
+            xyxy = np.clip(np.stack(cur_boxes, axis=0), 0.0, 1.0).astype(np.float32)
+        return rgb, ir, depth_ch, cls, xyxy
+
+
 def jitter_rgb(rgb: np.ndarray) -> np.ndarray:
     out = rgb.astype(np.float32)
     alpha = random.uniform(0.70, 1.22)
@@ -153,16 +515,21 @@ def jitter_ir(ir: np.ndarray) -> np.ndarray:
     return np.clip(out * alpha + beta, 0, 255).astype(np.uint8)
 
 
-def pack_three_modal_tensor(rgb, ir, depth_2ch, img_h: int, img_w: int) -> torch.Tensor:
+def pack_three_modal_tensor(rgb, ir, depth_ch, img_h: int, img_w: int) -> torch.Tensor:
     rgb_r = cv2.resize(rgb, (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     ir_r = cv2.resize(ir, (img_w, img_h), interpolation=cv2.INTER_LINEAR)
-    mask_r = cv2.resize(depth_2ch[:, :, 0], (img_w, img_h), interpolation=cv2.INTER_NEAREST)
-    dval_r = cv2.resize(depth_2ch[:, :, 1], (img_w, img_h), interpolation=cv2.INTER_LINEAR) * (mask_r > 0.5)
+    mask_r = cv2.resize(depth_ch[:, :, 0], (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+    dval_r = cv2.resize(depth_ch[:, :, 1], (img_w, img_h), interpolation=cv2.INTER_LINEAR) * (mask_r > 0.5)
+    d_tensors = [torch.from_numpy(mask_r).float(), torch.from_numpy(dval_r).float()]
+    if depth_ch.shape[2] >= 3:
+        # Preserve exact integer depth bits across object boundaries using nearest-neighbor resize.
+        dint_r = cv2.resize(depth_ch[:, :, 2], (img_w, img_h), interpolation=cv2.INTER_NEAREST) * (mask_r > 0.5)
+        d_tensors.append(torch.from_numpy(dint_r).float())
     return torch.cat(
         [
             torch.from_numpy(rgb_r).permute(2, 0, 1).float().div_(255.0),
             torch.from_numpy(ir_r).permute(2, 0, 1).float().div_(255.0),
-            torch.stack([torch.from_numpy(mask_r).float(), torch.from_numpy(dval_r).float()], dim=0),
+            torch.stack(d_tensors, dim=0),
         ],
         dim=0,
     )
@@ -176,52 +543,154 @@ class PRMLThreeModalDataset(Dataset):
         img_w: int,
         train: bool,
         ablation: str = "full",
+        mosaic_prob: float = 0.0,
+        include_raw_int: bool = False,
+        dedup_gt_iou: float = 0.0,
+        copypaste_bank: ThreeModalCopyPasteBank | None = None,
+        copypaste_prob: float = 0.0,
+        zoom_crop_prob: float = 0.0,
+        zoom_crop_scale: float = 0.42,
     ):
         self.items = items
         self.img_h = img_h
         self.img_w = img_w
         self.train = train
         self.ablation = ablation
+        self.mosaic_prob = mosaic_prob
+        self.include_raw_int = include_raw_int
+        self.dedup_gt_iou = dedup_gt_iou if train else 0.0
+        self.copypaste_bank = copypaste_bank if train else None
+        self.copypaste_prob = copypaste_prob if train else 0.0
+        self.zoom_crop_prob = zoom_crop_prob if train else 0.0
+        self.zoom_crop_scale = zoom_crop_scale
         self.min_crop_scale = 0.60
         self.p_crop = 0.70
 
     def __len__(self):
         return len(self.items)
 
-    def __getitem__(self, idx):
+    def _load_single(self, idx: int):
         p, label_dir = self.items[idx]
-        rgb, ir, depth_2ch = read_three_modal_arrays(p)
-        orig_h, orig_w = rgb.shape[:2]
-        cls, xyxy = load_yolo_labels(p, label_dir=label_dir)
+        rgb, ir, depth_ch = read_three_modal_arrays(p, include_raw_int=self.include_raw_int)
+        cls, xyxy = load_yolo_labels(p, label_dir=label_dir, dedup_iou=self.dedup_gt_iou)
+        return p, rgb, ir, depth_ch, cls, xyxy
 
-        if self.train:
-            if random.random() < self.p_crop:
-                rgb, ir, depth_2ch, cls, xyxy = sync_random_crop(
-                    rgb, ir, depth_2ch, cls, xyxy, min_scale=self.min_crop_scale
-                )
+    def _load_mosaic4(self, idx: int):
+        """Synchronized 4-image three-modal Mosaic onto (img_h, img_w) canvas."""
+        H, W = self.img_h, self.img_w
+        yc = random.randint(int(H * 0.35), int(H * 0.65))
+        xc = random.randint(int(W * 0.35), int(W * 0.65))
+        quads = [
+            (0, 0, xc, yc),
+            (xc, 0, W, yc),
+            (0, yc, xc, H),
+            (xc, yc, W, H),
+        ]
+        indices = [idx] + [random.randint(0, len(self.items) - 1) for _ in range(3)]
+        canvas_rgb = np.zeros((H, W, 3), dtype=np.uint8)
+        canvas_ir = np.zeros((H, W, 3), dtype=np.uint8)
+        canvas_d = np.zeros((H, W, 2), dtype=np.float32)
+        all_cls, all_xyxy = [], []
+        first_p = None
+
+        for qi, (sample_idx, (x0, y0, x1, y1)) in enumerate(zip(indices, quads)):
+            p, rgb, ir, depth_2ch, cls, xyxy = self._load_single(sample_idx)
+            if qi == 0:
+                first_p = p
             if random.random() < 0.50:
                 rgb = np.ascontiguousarray(rgb[:, ::-1])
                 ir = np.ascontiguousarray(ir[:, ::-1])
                 depth_2ch = np.ascontiguousarray(depth_2ch[:, ::-1])
                 if len(xyxy):
                     xyxy = np.stack([1.0 - xyxy[:, 2], xyxy[:, 1], 1.0 - xyxy[:, 0], xyxy[:, 3]], axis=1)
+
+            qw, qh = x1 - x0, y1 - y0
+            canvas_rgb[y0:y1, x0:x1] = cv2.resize(rgb, (qw, qh), interpolation=cv2.INTER_LINEAR)
+            canvas_ir[y0:y1, x0:x1] = cv2.resize(ir, (qw, qh), interpolation=cv2.INTER_LINEAR)
+            m_q = cv2.resize(depth_2ch[:, :, 0], (qw, qh), interpolation=cv2.INTER_NEAREST)
+            d_q = cv2.resize(depth_2ch[:, :, 1], (qw, qh), interpolation=cv2.INTER_LINEAR) * (m_q > 0.5)
+            canvas_d[y0:y1, x0:x1, 0] = m_q
+            canvas_d[y0:y1, x0:x1, 1] = d_q
+
+            if len(xyxy):
+                bx1 = (x0 + xyxy[:, 0] * qw) / W
+                by1 = (y0 + xyxy[:, 1] * qh) / H
+                bx2 = (x0 + xyxy[:, 2] * qw) / W
+                by2 = (y0 + xyxy[:, 3] * qh) / H
+                keep = ((bx2 - bx1) * W >= 4.0) & ((by2 - by1) * H >= 4.0)
+                if keep.any():
+                    all_cls.append(cls[keep])
+                    all_xyxy.append(np.stack([bx1[keep], by1[keep], bx2[keep], by2[keep]], axis=1))
+
+        if all_cls:
+            cls_cat = np.concatenate(all_cls, axis=0)
+            xyxy_cat = np.clip(np.concatenate(all_xyxy, axis=0), 0.0, 1.0).astype(np.float32)
+        else:
+            cls_cat = np.zeros((0,), dtype=np.int64)
+            xyxy_cat = np.zeros((0, 4), dtype=np.float32)
+        return first_p, canvas_rgb, canvas_ir, canvas_d, cls_cat, xyxy_cat
+
+    def __getitem__(self, idx):
+        if self.train and self.mosaic_prob > 0.0 and random.random() < self.mosaic_prob:
+            p, rgb, ir, depth_2ch, cls, xyxy = self._load_mosaic4(idx)
+            orig_h, orig_w = self.img_h, self.img_w
             if random.random() < 0.55:
                 rgb = jitter_rgb(rgb)
             if random.random() < 0.35:
                 ir = jitter_ir(ir)
-
-        tensor = pack_three_modal_tensor(rgb, ir, depth_2ch, self.img_h, self.img_w)
+            tensor = torch.cat(
+                [
+                    torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0),
+                    torch.from_numpy(ir).permute(2, 0, 1).float().div_(255.0),
+                    torch.from_numpy(depth_2ch).permute(2, 0, 1).float(),
+                ],
+                dim=0,
+            )
+        else:
+            p, rgb, ir, depth_2ch, cls, xyxy = self._load_single(idx)
+            orig_h, orig_w = rgb.shape[:2]
+            is_jpg = p.suffix.lower() == ".jpg"
+            if self.train:
+                if (not is_jpg) and self.copypaste_bank is not None and self.copypaste_prob > 0.0:
+                    if random.random() < self.copypaste_prob:
+                        rgb, ir, depth_2ch, cls, xyxy = self.copypaste_bank.apply(
+                            False, rgb, ir, depth_2ch, cls, xyxy
+                        )
+                if random.random() < self.p_crop:
+                    if (
+                        (not is_jpg)
+                        and self.zoom_crop_prob > 0.0
+                        and random.random() < (self.zoom_crop_prob / max(1e-6, self.p_crop))
+                    ):
+                        rgb, ir, depth_2ch, cls, xyxy = sync_target_zoom_crop(
+                            rgb, ir, depth_2ch, cls, xyxy, min_scale=self.zoom_crop_scale, max_scale=0.65
+                        )
+                    else:
+                        rgb, ir, depth_2ch, cls, xyxy = sync_random_crop(
+                            rgb, ir, depth_2ch, cls, xyxy, min_scale=self.min_crop_scale
+                        )
+                if random.random() < 0.50:
+                    rgb = np.ascontiguousarray(rgb[:, ::-1])
+                    ir = np.ascontiguousarray(ir[:, ::-1])
+                    depth_2ch = np.ascontiguousarray(depth_2ch[:, ::-1])
+                    if len(xyxy):
+                        xyxy = np.stack([1.0 - xyxy[:, 2], xyxy[:, 1], 1.0 - xyxy[:, 0], xyxy[:, 3]], axis=1)
+                if random.random() < 0.55:
+                    rgb = jitter_rgb(rgb)
+                if random.random() < 0.35:
+                    ir = jitter_ir(ir)
+            tensor = pack_three_modal_tensor(rgb, ir, depth_2ch, self.img_h, self.img_w)
 
         if self.train:
             if random.random() < 0.10:
                 tensor[3:6].zero_()
             if random.random() < 0.15:
-                tensor[6:8].zero_()
+                tensor[6:].zero_()
         else:
             if self.ablation in ("no_ir", "rgb_only"):
                 tensor[3:6].zero_()
             if self.ablation in ("no_depth", "rgb_only"):
-                tensor[6:8].zero_()
+                tensor[6:].zero_()
 
         if len(xyxy):
             cx = (xyxy[:, 0] + xyxy[:, 2]) * 0.5
@@ -259,13 +728,17 @@ def collate_fn(batch):
 
 
 def resize_batch_multimodal(imgs: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
-    """Resize an 8-channel batch to target_hw while preserving sharp binary depth validity masks."""
+    """Resize an 8/9-channel batch to target_hw while preserving sharp binary masks & exact integer depth."""
     if tuple(imgs.shape[-2:]) == target_hw:
         return imgs
     rgb_ir = torch.nn.functional.interpolate(imgs[:, 0:6], size=target_hw, mode="bilinear", align_corners=False)
     mask = torch.nn.functional.interpolate(imgs[:, 6:7], size=target_hw, mode="nearest")
     dval = torch.nn.functional.interpolate(imgs[:, 7:8], size=target_hw, mode="bilinear", align_corners=False) * (mask > 0.5)
-    return torch.cat([rgb_ir, mask, dval], dim=1)
+    parts = [rgb_ir, mask, dval]
+    if imgs.shape[1] >= 9:
+        dint = torch.nn.functional.interpolate(imgs[:, 8:9], size=target_hw, mode="nearest") * (mask > 0.5)
+        parts.append(dint)
+    return torch.cat(parts, dim=1)
 
 
 class ModelEMA:
@@ -452,11 +925,28 @@ def build_train_items(args) -> list[tuple[Path, Path | None]]:
         base_paths = list(dict.fromkeys(base_paths + _read_list(args.val_list)))
     items: list[tuple[Path, Path | None]] = []
     jpg_extra = max(0, int(round(args.jpg_weight)) - 1)
+    rfs_added = Counter()
     for p in base_paths:
         items.append((p, None))
-        if jpg_extra > 0 and p.suffix.lower() == ".jpg":
-            for _ in range(jpg_extra):
-                items.append((p, None))
+        is_jpg = p.suffix.lower() == ".jpg"
+        extra = jpg_extra if is_jpg else 0
+        if getattr(args, "rare_rfs", False):
+            cls, _ = load_yolo_labels(p, label_dir=None)
+            cls_set = set(int(c) for c in cls)
+            rare_extra = 0
+            if 11 in cls_set:
+                rare_extra = max(rare_extra, 3)  # tricycle (21 imgs -> 4x)
+            if (not is_jpg) and (10 in cls_set):
+                rare_extra = max(rare_extra, 3)  # .png uav (13 imgs -> 4x)
+            if 7 in cls_set:
+                rare_extra = max(rare_extra, 1)  # ball (75 imgs -> 2x)
+            if rare_extra > extra:
+                rfs_added[rare_extra] += 1
+                extra = rare_extra
+        for _ in range(extra):
+            items.append((p, None))
+    if getattr(args, "rare_rfs", False) and rfs_added:
+        print(f"Rare RFS extras applied: {dict(rfs_added)}", flush=True)
     if args.extra_list is not None:
         if args.extra_label_dir is None:
             raise ValueError("--extra-list requires --extra-label-dir")
@@ -475,7 +965,10 @@ def train(args) -> None:
     run_dir = ROOT / "runs" / args.name
     (run_dir / "weights").mkdir(parents=True, exist_ok=True)
 
-    model = build_multimodal_dfine(args.weights, num_labels=len(CLASS_NAMES), warm_map=COCO_WARM_MAP, arch=args.arch).cuda()
+    warm_map = select_warm_map(args.weights)
+    model = build_multimodal_dfine(
+        args.weights, num_labels=len(CLASS_NAMES), warm_map=warm_map, arch=args.arch, grad_ckpt=args.grad_ckpt
+    ).cuda()
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
     ir_params_cnt = sum(
         p.numel() for n, p in model.named_parameters() if any(k in n for k in ("ir_embedder", "ir_stage1", "ir_stage2"))
@@ -498,13 +991,23 @@ def train(args) -> None:
         "pretrained_weights": str(args.weights.resolve()),
         "full_data": args.full_data,
         "jpg_weight": args.jpg_weight,
+        "rare_rfs": args.rare_rfs,
+        "dedup_gt_iou": args.dedup_gt_iou,
+        "copypaste_prob": args.copypaste_prob,
+        "close_copypaste_epochs": args.close_copypaste_epochs,
+        "zoom_crop_prob": args.zoom_crop_prob,
+        "zoom_crop_scale": args.zoom_crop_scale,
         "multi_scale": args.multi_scale,
+        "mosaic_prob": args.mosaic_prob,
+        "close_mosaic_epochs": args.close_mosaic_epochs,
         "swa_epochs": args.swa_epochs,
         "extra_list": str(args.extra_list) if args.extra_list else None,
         "extra_label_dir": str(args.extra_label_dir) if args.extra_label_dir else None,
         "img_hw": [args.img_h, args.img_w],
         "epochs": args.epochs,
         "batch_size": args.batch,
+        "grad_accum": args.grad_accum,
+        "grad_ckpt": args.grad_ckpt,
         "lr_backbone": args.lr_backbone,
         "lr_ir": args.lr_ir,
         "lr_head": args.lr_head,
@@ -524,9 +1027,29 @@ def train(args) -> None:
     # Always prepare base dataset at the largest scale when multi-scale is enabled so downsampling stays crisp.
     load_h = max(args.img_h, max(hw[0] for hw in MULTI_SCALE_HW)) if args.multi_scale else args.img_h
     load_w = max(args.img_w, max(hw[1] for hw in MULTI_SCALE_HW)) if args.multi_scale else args.img_w
+    include_raw_int = args.arch in ("midfusion_rec", "midfusion_rec_v2")
 
-    train_ds = PRMLThreeModalDataset(train_items, load_h, load_w, train=True)
-    val_ds = PRMLThreeModalDataset(val_items, args.img_h, args.img_w, train=False, ablation="full")
+    cp_bank = None
+    if args.copypaste_prob > 0.0:
+        cp_bank = ThreeModalCopyPasteBank(train_items, dedup_iou=args.dedup_gt_iou, include_raw_int=include_raw_int)
+        print(f"Loaded {cp_bank.summary()}", flush=True)
+
+    train_ds = PRMLThreeModalDataset(
+        train_items,
+        load_h,
+        load_w,
+        train=True,
+        mosaic_prob=args.mosaic_prob,
+        include_raw_int=include_raw_int,
+        dedup_gt_iou=args.dedup_gt_iou,
+        copypaste_bank=cp_bank,
+        copypaste_prob=args.copypaste_prob,
+        zoom_crop_prob=args.zoom_crop_prob,
+        zoom_crop_scale=args.zoom_crop_scale,
+    )
+    val_ds = PRMLThreeModalDataset(
+        val_items, args.img_h, args.img_w, train=False, ablation="full", include_raw_int=include_raw_int
+    )
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch,
@@ -567,8 +1090,9 @@ def train(args) -> None:
         param_groups.append({"params": ir_pretrained_params, "lr": args.lr_ir})
 
     optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
-    total_steps = args.epochs * len(train_loader)
-    warmup_steps = len(train_loader)
+    steps_per_epoch = math.ceil(len(train_loader) / float(args.grad_accum))
+    total_steps = args.epochs * steps_per_epoch
+    warmup_steps = max(1, steps_per_epoch)
 
     def lr_lambda(step):
         if step < warmup_steps:
@@ -612,41 +1136,63 @@ def train(args) -> None:
     best_map = -1.0
     best_eval = None
     swa_states: list[dict] = []
+    opt_step = 0
 
     for epoch in range(1, args.epochs + 1):
         t0 = monotonic()
-        if epoch > args.epochs - 2:
+        if args.close_copypaste_epochs > 0 and epoch > args.epochs - args.close_copypaste_epochs:
+            train_ds.copypaste_prob = 0.0
+        else:
+            train_ds.copypaste_prob = args.copypaste_prob
+
+        if args.close_mosaic_epochs > 0 and epoch > args.epochs - args.close_mosaic_epochs:
+            train_ds.mosaic_prob = 0.0
+            train_ds.zoom_crop_prob = 0.0
             train_ds.min_crop_scale = 0.78
             train_ds.p_crop = 0.40
         else:
+            train_ds.mosaic_prob = args.mosaic_prob
+            train_ds.zoom_crop_prob = args.zoom_crop_prob
             train_ds.min_crop_scale = 0.60
             train_ds.p_crop = 0.70
 
         model.train()
         loss_sum = 0.0
         gnorm_sum = 0.0
-        for imgs, targets in train_loader:
+        n_batches = 0
+        n_opt_ep = 0
+        optimizer.zero_grad(set_to_none=True)
+        for b_idx, (imgs, targets) in enumerate(train_loader, start=1):
             imgs = imgs.cuda(non_blocking=True)
             if args.multi_scale:
-                target_hw = (args.img_h, args.img_w) if epoch > args.epochs - 2 else random.choice(MULTI_SCALE_HW)
+                target_hw = (args.img_h, args.img_w) if epoch > args.epochs - args.close_mosaic_epochs else random.choice(MULTI_SCALE_HW)
                 imgs = resize_batch_multimodal(imgs, target_hw)
             labels = [
                 {"class_labels": t["class_labels"].cuda(non_blocking=True), "boxes": t["boxes"].cuda(non_blocking=True)}
                 for t in targets
             ]
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 loss = model(pixel_values=imgs, labels=labels).loss
-            loss.backward()
-            gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm))
-            optimizer.step()
-            scheduler.step()
-            ema.update(model)
+            (loss / float(args.grad_accum)).backward()
             loss_sum += float(loss.detach())
-            gnorm_sum += gnorm
+            n_batches += 1
 
-        avg_loss = loss_sum / len(train_loader)
-        avg_gnorm = gnorm_sum / len(train_loader)
+            is_step = (b_idx % args.grad_accum == 0) or (b_idx == len(train_loader))
+            if is_step:
+                gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm))
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                ema.update(model)
+                gnorm_sum += gnorm
+                n_opt_ep += 1
+                opt_step += 1
+
+            if args.max_steps and opt_step >= args.max_steps:
+                break
+
+        avg_loss = loss_sum / max(1, n_batches)
+        avg_gnorm = gnorm_sum / max(1, n_opt_ep)
 
         if args.swa_epochs > 0 and epoch > args.epochs - args.swa_epochs:
             swa_states.append({k: v.detach().cpu().clone() for k, v in ema.ema.state_dict().items()})
@@ -654,9 +1200,12 @@ def train(args) -> None:
         if args.full_data:
             dt = monotonic() - t0
             energies = model.model.backbone.injection_energies()
+            bw_str = ""
+            if hasattr(model.model.backbone, "depth_stem") and hasattr(model.model.backbone.depth_stem, "last_bit_weights"):
+                bw_str = f" | bitW={model.model.backbone.depth_stem.last_bit_weights}"
             with open(csv_path, "a", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow([epoch, round(avg_loss, 4), round(avg_gnorm, 2), "", "", "", "", "", "", "", energies[0], energies[1], energies[2], round(dt, 1)])
-            print(f"Ep {epoch:02d}/{args.epochs} | loss={avg_loss:.3f} gn={avg_gnorm:.1f} | auxE={energies} | {dt:.1f}s", flush=True)
+            print(f"Ep {epoch:02d}/{args.epochs} | loss={avg_loss:.3f} gn={avg_gnorm:.1f} | auxE={energies}{bw_str} | {dt:.1f}s", flush=True)
             if epoch == args.epochs:
                 torch.save({"epoch": epoch, "arch": args.arch, "model_state_dict": ema.ema.state_dict()}, run_dir / "weights/last.pt")
         else:
@@ -706,6 +1255,9 @@ def train(args) -> None:
                 flush=True,
             )
 
+        if args.max_steps and opt_step >= args.max_steps:
+            break
+
     if swa_states:
         swa_sd = average_state_dicts(swa_states)
         swa_path = run_dir / "weights/swa.pt"
@@ -737,7 +1289,9 @@ def train(args) -> None:
         ema.ema.load_state_dict(ckpt["model_state_dict"], strict=True)
         ablation_report = {}
         for mode in ("full", "no_ir", "no_depth", "rgb_only"):
-            ab_ds = PRMLThreeModalDataset(val_items, args.img_h, args.img_w, train=False, ablation=mode)
+            ab_ds = PRMLThreeModalDataset(
+                val_items, args.img_h, args.img_w, train=False, ablation=mode, include_raw_int=include_raw_int
+            )
             ab_loader = DataLoader(ab_ds, batch_size=args.batch, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=collate_fn)
             ab_ev = evaluate(ema.ema, ab_loader, max_det=args.max_det)
             ablation_report[mode] = {
@@ -841,6 +1395,7 @@ def export(args) -> None:
     ckpt_sha = digest(args.checkpoint)
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     arch = args.arch or ckpt.get("arch", "zeroconv")
+    include_raw_int = arch in ("midfusion_rec", "midfusion_rec_v2")
     model = build_multimodal_dfine(args.weights, num_labels=len(CLASS_NAMES), warm_map=None, arch=arch)
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     model.cuda().eval()
@@ -863,7 +1418,7 @@ def export(args) -> None:
     with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
         for start in range(0, len(all_images), batch_size):
             chunk = all_images[start : start + batch_size]
-            triplets = [read_three_modal_arrays(p) for p in chunk]
+            triplets = [read_three_modal_arrays(p, include_raw_int=include_raw_int) for p in chunk]
             shapes = [t[0].shape[:2] for t in triplets]
             base_preds = predict_batch(
                 model,
@@ -980,13 +1535,21 @@ def main():
 
     p_train = sub.add_parser("train", help="Train unified three-modal D-FINE-XLarge.")
     p_train.add_argument("--name", required=True)
-    p_train.add_argument("--arch", choices=("zeroconv", "midfusion"), default="midfusion")
+    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"), default="midfusion")
     p_train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     p_train.add_argument("--train-list", type=Path, default=DEFAULT_TRAIN_LIST)
     p_train.add_argument("--val-list", type=Path, default=DEFAULT_VAL_LIST)
     p_train.add_argument("--full-data", action="store_true", help="Train on all 2,000 Train2000 images.")
     p_train.add_argument("--jpg-weight", type=float, default=1.0, help="Repeat factor for .jpg domain samples.")
+    p_train.add_argument("--rare-rfs", action="store_true", help="Enable targeted RFS repeats for tricycle/png-uav/ball.")
+    p_train.add_argument("--dedup-gt-iou", type=float, default=0.0, help="Deduplicate same-class GT overlaps >= IoU on load.")
+    p_train.add_argument("--copypaste-prob", type=float, default=0.0, help="Probability of domain-pure 3-modal rare Copy-Paste.")
+    p_train.add_argument("--close-copypaste-epochs", type=int, default=4, help="Disable Copy-Paste for the final N epochs (SWA window).")
+    p_train.add_argument("--zoom-crop-prob", type=float, default=0.0, help="Probability of inference-matched target zoom crop on .png.")
+    p_train.add_argument("--zoom-crop-scale", type=float, default=0.42, help="Min crop scale for target zoom crop.")
     p_train.add_argument("--multi-scale", action="store_true", help="Enable 16:9 multi-scale training.")
+    p_train.add_argument("--mosaic-prob", type=float, default=0.0, help="Probability of synchronized 4-image three-modal Mosaic.")
+    p_train.add_argument("--close-mosaic-epochs", type=int, default=2, help="Disable Mosaic/zoom and fix resolution for the final N epochs.")
     p_train.add_argument("--swa-epochs", type=int, default=4, help="Average last N EMA epochs into weights/swa.pt.")
     p_train.add_argument("--extra-list", type=Path, help="Optional extra image list (e.g. pseudo-labeled Test1000).")
     p_train.add_argument("--extra-label-dir", type=Path, help="Label directory for --extra-list.")
@@ -994,6 +1557,9 @@ def main():
     p_train.add_argument("--img-w", type=int, default=1280)
     p_train.add_argument("--epochs", type=int, default=18)
     p_train.add_argument("--batch", type=int, default=8)
+    p_train.add_argument("--grad-accum", type=int, default=1)
+    p_train.add_argument("--grad-ckpt", action="store_true", help="Enable backbone gradient checkpointing.")
+    p_train.add_argument("--max-steps", type=int, default=0)
     p_train.add_argument("--workers", type=int, default=6)
     p_train.add_argument("--lr-backbone", type=float, default=2e-5)
     p_train.add_argument("--lr-ir", type=float, default=5e-5)
@@ -1008,7 +1574,7 @@ def main():
     p_exp = sub.add_parser("export", help="Export verified Test1000 results.zip.")
     p_exp.add_argument("--checkpoint", type=Path, required=True)
     p_exp.add_argument("--output-dir", type=Path, required=True)
-    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion"))
+    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"))
     p_exp.add_argument("--local-config", type=Path, help="Optional JSON with grid/fw/fh/params for local-view fusion.")
     p_exp.add_argument("--mode-name", help="Optional submission candidate name.")
     p_exp.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)

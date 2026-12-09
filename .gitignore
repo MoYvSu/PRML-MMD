@@ -150,6 +150,7 @@ dmypy.json
 # datasets and projects (ignore /datasets dir at root only to allow for docs/en/datasets dir)
 /data/
 /datasets
+results/
 runs/
 wandb/
 .DS_Store

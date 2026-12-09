@@ -16,12 +16,16 @@ MAX_DEPTH_MM = 20_000.0
 LOG_MAX_DEPTH_M = math.log1p(MAX_DEPTH_MM / 1000.0)
 
 
-def encode_physical_depth(raw_depth: np.ndarray) -> np.ndarray:
-    """Convert raw uint16 (mm) or uint8 depth image to 2-channel float32 [valid_mask, near_log_depth].
+def encode_physical_depth(raw_depth: np.ndarray, include_raw_int: bool = False) -> np.ndarray:
+    """Convert raw uint16 (mm) or uint8 depth image to float32 depth channels.
 
     - Channel 0 (valid_mask): 1.0 where sensor depth > 0, else 0.0.
     - Channel 1 (near_log_depth): smooth [0, 1] representation where closer valid objects have higher
       response (~1.0), far objects (~20m) decay smoothly toward ~0.15, and invalid pixels are 0.0.
+    - Optional Channel 2 (depth_int_norm, when include_raw_int=True): exact integer physical depth
+      scaled by 1/32768.0 so GPU DepthRECStem can recover exact 15-bit Gray-code bit planes.
+      Both .png (uint16 mm) and .jpg (uint8, shifted << 6 into b6..b13) share the same polarity
+      (small non-zero = near, large = far).
     """
     if raw_depth.ndim == 3:
         if raw_depth.shape[2] == 1:
@@ -36,15 +40,21 @@ def encode_physical_depth(raw_depth: np.ndarray) -> np.ndarray:
         depth_m = np.minimum(raw_depth.astype(np.float32), MAX_DEPTH_MM) / 1000.0
         log_norm = np.log1p(depth_m) / LOG_MAX_DEPTH_M  # [0, 1]
         near_depth = (1.0 - 0.85 * log_norm) * valid
+        raw_int = np.minimum(raw_depth.astype(np.int32), int(MAX_DEPTH_MM))
     else:
         # 8-bit depth (.jpg domain): keep normalized [0, 1] masked by valid readings.
         near_depth = (raw_depth.astype(np.float32) / 255.0) * valid
+        # Align 8-bit values into b6..b13 (same polarity: small=near, large=far; b0..b5=0).
+        raw_int = raw_depth.astype(np.int32) << 6
 
+    if include_raw_int:
+        depth_int_norm = (raw_int.astype(np.float32) / 32768.0) * valid
+        return np.stack([valid, near_depth, depth_int_norm], axis=-1).astype(np.float32)
     return np.stack([valid, near_depth], axis=-1).astype(np.float32)
 
 
-def read_three_modal_arrays(visible_path: Path):
-    """Load spatially aligned RGB (H,W,3 uint8), IR (H,W,3 uint8), and physical depth (H,W,2 float32)."""
+def read_three_modal_arrays(visible_path: Path, include_raw_int: bool = False):
+    """Load spatially aligned RGB (H,W,3 uint8), IR (H,W,3 uint8), and physical depth (H,W,2|3 float32)."""
     parts = list(visible_path.parts)
     if "visible" not in parts[:-1]:
         raise ValueError(f"Expected image inside a 'visible' directory: {visible_path}")
@@ -66,14 +76,14 @@ def read_three_modal_arrays(visible_path: Path):
 
     rgb = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
     ir = cv2.cvtColor(ir_bgr, cv2.COLOR_BGR2RGB)
-    depth_2ch = encode_physical_depth(raw_depth)
+    depth_ch = encode_physical_depth(raw_depth, include_raw_int=include_raw_int)
 
     h, w = rgb.shape[:2]
     if ir.shape[:2] != (h, w):
         ir = cv2.resize(ir, (w, h), interpolation=cv2.INTER_LINEAR)
-    if depth_2ch.shape[:2] != (h, w):
-        depth_2ch = cv2.resize(depth_2ch, (w, h), interpolation=cv2.INTER_NEAREST)
-    return rgb, ir, depth_2ch
+    if depth_ch.shape[:2] != (h, w):
+        depth_ch = cv2.resize(depth_ch, (w, h), interpolation=cv2.INTER_NEAREST)
+    return rgb, ir, depth_ch
 
 
 class ConvGNAct(nn.Module):
@@ -238,6 +248,228 @@ class DepthStem(nn.Module):
         return self.net(x)
 
 
+class DepthRECStem(nn.Module):
+    """OWL-Net-inspired Bit-Plane Depth Encoder (REC) using 12 Gray-code bit planes (b3..b14).
+
+    Decomposes exact integer physical depth (0..20,000 mm; .jpg uint8 shifted << 6 into b6..b13)
+    into Gray-code binary bit planes spanning 8 mm -> 16.4 m in log-2 steps. Computes per-image
+    bit variability beta = 4*rho*(1-rho) and spatial coherence phi = clip(1 - d/(2*rho*(1-rho)+eps))
+    to form bit significance r = beta * phi, refined by a tiny MLP to dynamically reweight bit planes
+    before stride-8 convolutional encoding.
+    """
+
+    def __init__(self, c_out: int = 64, bit_start: int = 3, bit_end: int = 14):
+        super().__init__()
+        shifts = torch.arange(bit_start, bit_end + 1, dtype=torch.int32).view(1, -1, 1, 1)
+        self.register_buffer("bit_shifts", shifts, persistent=False)
+        n_bits = int(bit_end - bit_start + 1)
+        self.bit_mlp = nn.Sequential(
+            nn.Linear(n_bits, 32),
+            nn.SiLU(inplace=True),
+            nn.Linear(32, n_bits),
+        )
+        # Start near neutral modulation so step-0 weighting equals exact physical r = beta * phi.
+        nn.init.zeros_(self.bit_mlp[-1].weight)
+        nn.init.zeros_(self.bit_mlp[-1].bias)
+        self.net = nn.Sequential(
+            ConvGNAct(2 + n_bits, 24, k=1, s=1),
+            ConvGNAct(24, 24, k=3, s=2),
+            ConvGNAct(24, 32, k=3, s=2),
+            ConvGNAct(32, c_out, k=3, s=2),
+            ConvGNAct(c_out, c_out, k=3, s=1),
+        )
+        self.last_bit_weights = [0.0] * n_bits
+
+    def forward(self, depth_3ch: torch.Tensor) -> torch.Tensor:
+        valid = depth_3ch[:, 0:1]
+        near = depth_3ch[:, 1:2]
+        d_norm = depth_3ch[:, 2]
+
+        with torch.no_grad():
+            d_int = torch.round(d_norm.float() * 32768.0).to(torch.int32).clamp_(0, 32767)
+            d_int = d_int * (valid[:, 0] > 0.5).to(torch.int32)
+            # Gray code flips only 1 bit across adjacent depth boundaries.
+            g_int = d_int ^ (d_int >> 1)
+            bp_f = ((g_int.unsqueeze(1) >> self.bit_shifts) & 1).float()  # [B, 12, H, W]
+
+            rho = bp_f.mean(dim=(-2, -1))
+            beta = 4.0 * rho * (1.0 - rho)
+            dx = (bp_f[..., :, 1:] - bp_f[..., :, :-1]).abs().mean(dim=(-2, -1))
+            dy = (bp_f[..., 1:, :] - bp_f[..., :-1, :]).abs().mean(dim=(-2, -1))
+            d_var = 0.5 * (dx + dy)
+            phi = (1.0 - d_var / (2.0 * rho * (1.0 - rho) + 1e-5)).clamp_(0.0, 1.0)
+            sig_r = beta * phi  # [B, 12]
+
+        sig_r_t = sig_r.to(depth_3ch.dtype)
+        bit_w = sig_r_t * (1.0 + torch.tanh(self.bit_mlp(sig_r_t)))  # [B, 12]
+        with torch.no_grad():
+            self.last_bit_weights = [round(float(x), 3) for x in bit_w.detach().float().mean(dim=0).tolist()]
+
+        bp_weighted = bp_f.to(depth_3ch.dtype) * bit_w[:, :, None, None]
+        x = torch.cat([valid, near, bp_weighted], dim=1)
+        return self.net(x)
+
+
+class DepthRECStemV2(nn.Module):
+    """Depth-REC v2: valid-masked OWL-Net bit significance + continuous soft Gray-code bit-waves.
+
+    Fixes two v1 flaws:
+    1. Computes occupancy rho, Bernoulli variability beta, and spatial coherence phi STRICTLY over
+       valid depth pixels (valid > 0.5) and adjacent valid pixel pairs, preventing sparse/local-tile
+       zero-depth regions from inflating phi on noisy low bits.
+    2. Applies bit significance weights to continuous triangular bit-waves B_k^soft(d) in [0, 1]
+       (continuous counterpart of Gray-code bit planes), preserving 2^k mm log-scale boundary
+       sensitivity without creating discontinuous 0->1 zebra contour edges on smooth sloped ground.
+    """
+
+    def __init__(self, c_out: int = 64, bit_start: int = 3, bit_end: int = 14):
+        super().__init__()
+        shifts = torch.arange(bit_start, bit_end + 1, dtype=torch.int32).view(1, -1, 1, 1)
+        scales = (2.0 ** torch.arange(bit_start, bit_end + 1, dtype=torch.float32)).view(1, -1, 1, 1)
+        self.register_buffer("bit_shifts", shifts, persistent=False)
+        self.register_buffer("bit_scales", scales, persistent=False)
+        n_bits = int(bit_end - bit_start + 1)
+        self.bit_mlp = nn.Sequential(
+            nn.Linear(n_bits, 32),
+            nn.SiLU(inplace=True),
+            nn.Linear(32, n_bits),
+        )
+        nn.init.zeros_(self.bit_mlp[-1].weight)
+        nn.init.zeros_(self.bit_mlp[-1].bias)
+        self.net = nn.Sequential(
+            ConvGNAct(2 + n_bits, 24, k=1, s=1),
+            ConvGNAct(24, 24, k=3, s=2),
+            ConvGNAct(24, 32, k=3, s=2),
+            ConvGNAct(32, c_out, k=3, s=2),
+            ConvGNAct(c_out, c_out, k=3, s=1),
+        )
+        self.last_bit_weights = [0.0] * n_bits
+
+    def forward(self, depth_3ch: torch.Tensor) -> torch.Tensor:
+        valid = (depth_3ch[:, 0:1] > 0.5).to(depth_3ch.dtype)
+        near = depth_3ch[:, 1:2] * valid
+        d_norm = depth_3ch[:, 2]
+
+        with torch.no_grad():
+            valid_f = valid.float()
+            valid_cnt = valid_f.sum(dim=(-2, -1)).clamp_min(1.0)  # [B, 1]
+            has_valid = (valid_f.sum(dim=(-2, -1)) >= 64.0).float()  # [B, 1]
+
+            d_float = torch.round(d_norm.float() * 32768.0).clamp_(0.0, 32767.0) * valid_f[:, 0]
+            d_int = d_float.to(torch.int32)
+            # Discrete Gray-code bit planes for valid-masked (beta, phi) significance estimation.
+            g_int = d_int ^ (d_int >> 1)
+            bp_bin = ((g_int.unsqueeze(1) >> self.bit_shifts) & 1).float()  # [B, 12, H, W]
+
+            rho = (bp_bin * valid_f).sum(dim=(-2, -1)) / valid_cnt  # [B, 12]
+            beta = 4.0 * rho * (1.0 - rho)
+
+            vx = valid_f[..., :, 1:] * valid_f[..., :, :-1]
+            vy = valid_f[..., 1:, :] * valid_f[..., :-1, :]
+            vx_cnt = vx.sum(dim=(-2, -1)).clamp_min(1.0)
+            vy_cnt = vy.sum(dim=(-2, -1)).clamp_min(1.0)
+            dx = ((bp_bin[..., :, 1:] - bp_bin[..., :, :-1]).abs() * vx).sum(dim=(-2, -1)) / vx_cnt
+            dy = ((bp_bin[..., 1:, :] - bp_bin[..., :-1, :]).abs() * vy).sum(dim=(-2, -1)) / vy_cnt
+            d_var = 0.5 * (dx + dy)
+            phi = (1.0 - d_var / (2.0 * rho * (1.0 - rho) + 1e-5)).clamp_(0.0, 1.0)
+            sig_r = beta * phi * has_valid  # [B, 12]
+
+            # Continuous soft Gray-code bit-waves: zero step-edge artifacts on smooth sloped ground.
+            bp_soft = (1.0 - (torch.remainder(d_float.unsqueeze(1) / self.bit_scales, 2.0) - 1.0).abs()) * valid_f
+
+        sig_r_t = sig_r.to(depth_3ch.dtype)
+        bit_w = sig_r_t * (1.0 + torch.tanh(self.bit_mlp(sig_r_t)))
+        with torch.no_grad():
+            self.last_bit_weights = [round(float(x), 3) for x in bit_w.detach().float().mean(dim=0).tolist()]
+
+        bp_weighted = bp_soft.to(depth_3ch.dtype) * bit_w[:, :, None, None]
+        x = torch.cat([valid, near, bp_weighted], dim=1)
+        return self.net(x)
+
+
+class DecoupledMidFusion(nn.Module):
+    """Decoupled IR + Valid-Depth-Gated Zero-Conv fusion at stride 8.
+
+    Separates IR (un-normalized pretrained HGNetV2 activations) and Depth-REC (GroupNorm activations)
+    into independent normalized gated Zero-Conv residual paths so IR norm cannot drown out Depth-REC,
+    and explicitly multiplies the depth residual by the downsampled valid depth mask so zero-depth
+    regions (72% of tiny targets, 78% of .jpg) receive strictly zero depth bias leakage.
+    """
+
+    def __init__(self, c_rgb: int, c_ir: int, c_depth: int, gate_dim: int = 64):
+        super().__init__()
+        self.ir_proj = nn.Sequential(
+            ConvGNAct(c_ir, c_rgb, k=1, s=1),
+            ConvGNAct(c_rgb, c_rgb, k=3, s=1, g=c_rgb),
+        )
+        self.depth_proj = nn.Sequential(
+            ConvGNAct(c_depth, c_rgb, k=1, s=1),
+            ConvGNAct(c_rgb, c_rgb, k=3, s=1, g=c_rgb),
+        )
+        self.rgb_reduce = ConvGNAct(c_rgb, gate_dim, k=1, s=1)
+        self.ir_reduce = ConvGNAct(c_rgb, gate_dim, k=1, s=1)
+        self.depth_reduce = ConvGNAct(c_rgb, gate_dim, k=1, s=1)
+
+        self.ir_spatial_gate = nn.Sequential(
+            ConvGNAct(gate_dim * 2, gate_dim, k=3, s=1),
+            nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.ir_channel_gate = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(gate_dim * 2, gate_dim, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(gate_dim, c_rgb, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.depth_spatial_gate = nn.Sequential(
+            ConvGNAct(gate_dim * 2, gate_dim, k=3, s=1),
+            nn.Conv2d(gate_dim, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.depth_channel_gate = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(gate_dim * 2, gate_dim, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(gate_dim, c_rgb, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.ir_zero_conv = nn.Conv2d(c_rgb, c_rgb, kernel_size=1, bias=True)
+        self.depth_zero_conv = nn.Conv2d(c_rgb, c_rgb, kernel_size=1, bias=True)
+        nn.init.zeros_(self.ir_zero_conv.weight)
+        nn.init.zeros_(self.ir_zero_conv.bias)
+        nn.init.zeros_(self.depth_zero_conv.weight)
+        nn.init.zeros_(self.depth_zero_conv.bias)
+
+        self.last_ir_energy = 0.0
+        self.last_depth_energy = 0.0
+
+    def forward(self, rgb: torch.Tensor, ir: torch.Tensor, depth: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+        if ir.shape[-2:] != rgb.shape[-2:]:
+            ir = nn.functional.interpolate(ir, size=rgb.shape[-2:], mode="bilinear", align_corners=False)
+        if depth.shape[-2:] != rgb.shape[-2:]:
+            depth = nn.functional.interpolate(depth, size=rgb.shape[-2:], mode="bilinear", align_corners=False)
+        valid_s2 = nn.functional.adaptive_avg_pool2d((valid_mask > 0.5).to(rgb.dtype), rgb.shape[-2:])
+
+        rgb_r = self.rgb_reduce(rgb)
+
+        ir_f = self.ir_proj(ir)
+        joint_ir = torch.cat([rgb_r, self.ir_reduce(ir_f)], dim=1)
+        delta_ir = self.ir_zero_conv(ir_f * self.ir_spatial_gate(joint_ir) * self.ir_channel_gate(joint_ir))
+
+        d_f = self.depth_proj(depth)
+        joint_d = torch.cat([rgb_r, self.depth_reduce(d_f)], dim=1)
+        delta_d = self.depth_zero_conv(d_f * self.depth_spatial_gate(joint_d) * self.depth_channel_gate(joint_d))
+        delta_d = delta_d * valid_s2
+
+        with torch.no_grad():
+            denom = rgb.detach().float().norm().clamp_min(1e-6)
+            self.last_ir_energy = float(delta_ir.detach().float().norm() / denom)
+            self.last_depth_energy = float(delta_d.detach().float().norm() / denom)
+        return rgb + delta_ir + delta_d
+
+
 class MidFusion(nn.Module):
     """Gated Zero-Conv injection of IR + depth features into the RGB stage-2 (stride 8) feature map."""
 
@@ -288,9 +520,19 @@ class PretrainedIRMidFusionBackbone(nn.Module):
     The zero-initialized output projection makes the model identical to the RGB detector at step 0.
     """
 
-    def __init__(self, rgb_encoder: nn.Module, depth_channels: int = 64):
+    def __init__(
+        self,
+        rgb_encoder: nn.Module,
+        depth_channels: int = 64,
+        use_depth_rec: bool = False,
+        rec_version: int = 1,
+        grad_ckpt: bool = False,
+    ):
         super().__init__()
         self.rgb_encoder = rgb_encoder
+        self.use_depth_rec = use_depth_rec
+        self.rec_version = rec_version if use_depth_rec else 0
+        self.grad_ckpt = grad_ckpt
         hg = rgb_encoder.model
         self.ir_embedder = copy.deepcopy(hg.embedder)
         self.ir_stage1 = copy.deepcopy(hg.encoder.stages[0])
@@ -298,20 +540,44 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         with torch.no_grad():
             probe = torch.zeros(1, 3, 64, 64)
             c_stage2 = hg.encoder.stages[1](hg.encoder.stages[0](hg.embedder(probe))).shape[1]
-        self.depth_stem = DepthStem(depth_channels)
-        self.fusion = MidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
+        if self.rec_version == 2:
+            self.depth_stem = DepthRECStemV2(depth_channels)
+            self.fusion = DecoupledMidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
+        elif self.rec_version == 1:
+            self.depth_stem = DepthRECStem(depth_channels)
+            self.fusion = MidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
+        else:
+            self.depth_stem = DepthStem(depth_channels)
+            self.fusion = MidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
+
+    def _run_mod(self, mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        if self.grad_ckpt and self.training and x.requires_grad:
+            return torch.utils.checkpoint.checkpoint(mod, x, use_reentrant=False)
+        return mod(x)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
-        if pixel_values.shape[1] != 8:
-            raise ValueError(f"Expected 8 channels [RGB(3), IR(3), Depth(2)], got {pixel_values.shape[1]}")
-        rgb, ir, depth = pixel_values[:, 0:3], pixel_values[:, 3:6], pixel_values[:, 6:8]
+        expected_c = 9 if self.use_depth_rec else 8
+        if pixel_values.shape[1] != expected_c:
+            raise ValueError(f"Expected {expected_c} channels for use_depth_rec={self.use_depth_rec}, got {pixel_values.shape[1]}")
+        rgb, ir, depth = pixel_values[:, 0:3], pixel_values[:, 3:6], pixel_values[:, 6:expected_c]
         hg = self.rgb_encoder.model
         stages = hg.encoder.stages
-        s2 = stages[1](stages[0](hg.embedder(rgb)))
-        ir2 = self.ir_stage2(self.ir_stage1(self.ir_embedder(ir)))
-        s2 = self.fusion(s2, ir2, self.depth_stem(depth))
-        s3 = stages[2](s2)
-        s4 = stages[3](s3)
+        s0 = hg.embedder(rgb)
+        s1 = self._run_mod(stages[0], s0)
+        s2 = self._run_mod(stages[1], s1)
+
+        ir0 = self.ir_embedder(ir)
+        ir1 = self._run_mod(self.ir_stage1, ir0)
+        ir2 = self._run_mod(self.ir_stage2, ir1)
+
+        d2 = self._run_mod(self.depth_stem, depth)
+        if self.rec_version == 2:
+            s2 = self.fusion(s2, ir2, d2, depth[:, 0:1])
+        else:
+            s2 = self.fusion(s2, ir2, d2)
+
+        s3 = self._run_mod(stages[2], s2)
+        s4 = self._run_mod(stages[3], s3)
         out = []
         for feature_map in (s2, s3, s4):
             mask = nn.functional.interpolate(pixel_mask[None].float(), size=feature_map.shape[-2:]).to(torch.bool)[0]
@@ -319,27 +585,48 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         return out
 
     def injection_energies(self):
+        if self.rec_version == 2:
+            return [round(self.fusion.last_ir_energy, 4), round(self.fusion.last_depth_energy, 4), 0.0]
         return [round(self.fusion.last_rel_energy, 4), 0.0, 0.0]
 
 
-def build_multimodal_dfine(weights_dir: Path, num_labels: int = 12, warm_map: dict | None = None, arch: str = "zeroconv"):
+def build_multimodal_dfine(
+    weights_dir: Path,
+    num_labels: int = 12,
+    warm_map: dict | None = None,
+    arch: str = "zeroconv",
+    grad_ckpt: bool = False,
+):
     """Load pretrained D-FINE-XLarge and wrap its backbone for three-modal input.
 
     arch="zeroconv": randomly initialized IR+depth pyramid injected at stride 8/16/32 (previous run).
     arch="midfusion": pretrained IR copy of stem + stages 1-2, tiny depth stem, fusion inside the backbone.
+    arch="midfusion_rec": midfusion with v1 hard Gray-code bit-plane DepthRECStem (9ch input).
+    arch="midfusion_rec_v2": midfusion with valid-masked soft bit-wave DepthRECStemV2 + DecoupledMidFusion (9ch).
     """
-    if arch not in ("zeroconv", "midfusion"):
+    if arch not in ("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"):
         raise ValueError(f"Unknown arch: {arch}")
     model = DFineForObjectDetection.from_pretrained(
-        str(weights_dir), num_labels=num_labels, ignore_mismatched_sizes=True, local_files_only=True
+        str(weights_dir),
+        num_labels=num_labels,
+        ignore_mismatched_sizes=True,
+        local_files_only=True,
+        use_kernels=False,
     )
     model.config.eval_size = None
     model.config.anchor_image_size = None
+    model.config.use_kernels = False
 
     if warm_map is not None:
         from safetensors.torch import load_file
 
         ckpt = load_file(str(weights_dir / "model.safetensors"))
+        src_num_classes = len(getattr(model.config, "id2label", {})) or 80
+        # Read original pretrained class count from checkpoint enc_score_head when available.
+        for k, v in ckpt.items():
+            if k.endswith("enc_score_head.bias") and v.ndim == 1:
+                src_num_classes = int(v.shape[0])
+                break
         prior_bias = -math.log((1.0 - 0.01) / 0.01)
         msd = model.state_dict()
         copied = 0
@@ -349,23 +636,33 @@ def build_multimodal_dfine(weights_dir: Path, num_labels: int = 12, warm_map: di
             src = ckpt[key]
             if src.shape == tensor.shape:
                 continue
-            if src.shape[0] == 80 and tensor.shape[0] == num_labels:
+            if src.shape[0] == src_num_classes and tensor.shape[0] == num_labels:
                 with torch.no_grad():
                     if tensor.ndim == 1:
                         tensor.fill_(prior_bias)
                     for dst_c, src_cs in warm_map.items():
                         tensor[dst_c].copy_(src[src_cs].mean(dim=0))
                 copied += 1
-            elif src.shape[0] == 81 and tensor.shape[0] == num_labels + 1:
+            elif src.shape[0] == src_num_classes + 1 and tensor.shape[0] == num_labels + 1:
                 with torch.no_grad():
                     for dst_c, src_cs in warm_map.items():
                         tensor[dst_c].copy_(src[src_cs].mean(dim=0))
                     tensor[-1].copy_(src[-1])
                 copied += 1
-        print(f"Warm-started {copied} classification head tensors from COCO-80 semantic mapping.", flush=True)
+        print(
+            f"Warm-started {copied} classification head tensors from {src_num_classes}-class semantic mapping "
+            f"({len(warm_map)}/{num_labels} classes).",
+            flush=True,
+        )
 
-    if arch == "midfusion":
-        model.model.backbone = PretrainedIRMidFusionBackbone(model.model.backbone)
+    if arch in ("midfusion", "midfusion_rec", "midfusion_rec_v2"):
+        rec_v = 2 if arch == "midfusion_rec_v2" else (1 if arch == "midfusion_rec" else 0)
+        model.model.backbone = PretrainedIRMidFusionBackbone(
+            model.model.backbone,
+            use_depth_rec=(rec_v > 0),
+            rec_version=rec_v,
+            grad_ckpt=grad_ckpt,
+        )
     else:
         rgb_channels = tuple(model.config.encoder_in_channels)
         model.model.backbone = ZeroConvThreeModalBackbone(model.model.backbone, rgb_channels=rgb_channels)
