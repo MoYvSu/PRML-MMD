@@ -498,7 +498,7 @@ class MidFusion(nn.Module):
         nn.init.zeros_(self.zero_conv.bias)
         self.last_rel_energy = 0.0
 
-    def forward(self, rgb: torch.Tensor, ir: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
+    def forward(self, rgb: torch.Tensor, ir: torch.Tensor, depth: torch.Tensor, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         if ir.shape[-2:] != rgb.shape[-2:]:
             ir = nn.functional.interpolate(ir, size=rgb.shape[-2:], mode="bilinear", align_corners=False)
         if depth.shape[-2:] != rgb.shape[-2:]:
@@ -506,18 +506,20 @@ class MidFusion(nn.Module):
         aux = self.aux_proj(torch.cat([ir, depth], dim=1))
         joint = torch.cat([self.rgb_reduce(rgb), self.aux_reduce(aux)], dim=1)
         delta = self.zero_conv(aux * self.spatial_gate(joint) * self.channel_gate(joint))
+        if valid_mask is not None:
+            vm = nn.functional.adaptive_avg_pool2d(valid_mask.to(rgb.dtype), rgb.shape[-2:])
+            delta = delta * vm
         with torch.no_grad():
             self.last_rel_energy = float(delta.detach().float().norm() / rgb.detach().float().norm().clamp_min(1e-6))
         return rgb + delta
 
 
 class PretrainedIRMidFusionBackbone(nn.Module):
-    """RGB HGNetV2 backbone with a pretrained IR copy of stem + stages 1-2 and mid-level fusion.
+    """RGB HGNetV2 backbone with pretrained IR copy and zero-conv mid-level fusion.
 
-    The IR branch starts from a copy of the pretrained RGB weights, so it is not trained from scratch,
-    and it never shares parameters with the RGB path. Fusion happens inside the backbone at stride 8,
-    so the pretrained RGB stages 3-4, the hybrid encoder, and the decoder all consume fused features.
-    The zero-initialized output projection makes the model identical to the RGB detector at step 0.
+    - multi_scale_ir=False ("midfusion"): pretrained IR stem + stages 1-2, fusion at stride 8 (s2).
+    - multi_scale_ir=True  ("midfusion_ms"): adds pretrained IR stage 3 + stride-16 depth fusion at s3,
+      plus explicit IR valid-border masking to suppress the ~10% pitch-black IR perspective edges.
     """
 
     def __init__(
@@ -527,19 +529,25 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         use_depth_rec: bool = False,
         rec_version: int = 1,
         grad_ckpt: bool = False,
+        multi_scale_ir: bool = False,
+        mask_ir_border: bool = False,
     ):
         super().__init__()
         self.rgb_encoder = rgb_encoder
         self.use_depth_rec = use_depth_rec
         self.rec_version = rec_version if use_depth_rec else 0
         self.grad_ckpt = grad_ckpt
+        self.multi_scale_ir = multi_scale_ir
+        self.mask_ir_border = mask_ir_border or multi_scale_ir
         hg = rgb_encoder.model
         self.ir_embedder = copy.deepcopy(hg.embedder)
         self.ir_stage1 = copy.deepcopy(hg.encoder.stages[0])
         self.ir_stage2 = copy.deepcopy(hg.encoder.stages[1])
         with torch.no_grad():
             probe = torch.zeros(1, 3, 64, 64)
-            c_stage2 = hg.encoder.stages[1](hg.encoder.stages[0](hg.embedder(probe))).shape[1]
+            p2 = hg.encoder.stages[1](hg.encoder.stages[0](hg.embedder(probe)))
+            c_stage2 = p2.shape[1]
+            c_stage3 = hg.encoder.stages[2](p2).shape[1]
         if self.rec_version == 2:
             self.depth_stem = DepthRECStemV2(depth_channels)
             self.fusion = DecoupledMidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
@@ -549,6 +557,11 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         else:
             self.depth_stem = DepthStem(depth_channels)
             self.fusion = MidFusion(c_rgb=c_stage2, c_ir=c_stage2, c_depth=depth_channels)
+
+        if self.multi_scale_ir:
+            self.ir_stage3 = copy.deepcopy(hg.encoder.stages[2])
+            self.depth_s3 = ConvGNAct(depth_channels, depth_channels, k=3, s=2)
+            self.fusion_s3 = MidFusion(c_rgb=c_stage3, c_ir=c_stage3, c_depth=depth_channels, gate_dim=64)
 
     def _run_mod(self, mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
         if self.grad_ckpt and self.training and x.requires_grad:
@@ -571,12 +584,19 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         ir2 = self._run_mod(self.ir_stage2, ir1)
 
         d2 = self._run_mod(self.depth_stem, depth)
+        ir_valid = (ir.amax(dim=1, keepdim=True) > 0.015).to(rgb.dtype) if self.mask_ir_border else None
         if self.rec_version == 2:
             s2 = self.fusion(s2, ir2, d2, depth[:, 0:1])
+        elif ir_valid is not None:
+            s2 = self.fusion(s2, ir2, d2, valid_mask=ir_valid)
         else:
             s2 = self.fusion(s2, ir2, d2)
 
         s3 = self._run_mod(stages[2], s2)
+        if self.multi_scale_ir:
+            ir3 = self._run_mod(self.ir_stage3, ir2)
+            d3 = self._run_mod(self.depth_s3, d2)
+            s3 = self.fusion_s3(s3, ir3, d3, valid_mask=ir_valid)
         s4 = self._run_mod(stages[3], s3)
         out = []
         for feature_map in (s2, s3, s4):
@@ -587,6 +607,8 @@ class PretrainedIRMidFusionBackbone(nn.Module):
     def injection_energies(self):
         if self.rec_version == 2:
             return [round(self.fusion.last_ir_energy, 4), round(self.fusion.last_depth_energy, 4), 0.0]
+        if self.multi_scale_ir:
+            return [round(self.fusion.last_rel_energy, 4), round(self.fusion_s3.last_rel_energy, 4), 0.0]
         return [round(self.fusion.last_rel_energy, 4), 0.0, 0.0]
 
 
@@ -604,7 +626,7 @@ def build_multimodal_dfine(
     arch="midfusion_rec": midfusion with v1 hard Gray-code bit-plane DepthRECStem (9ch input).
     arch="midfusion_rec_v2": midfusion with valid-masked soft bit-wave DepthRECStemV2 + DecoupledMidFusion (9ch).
     """
-    if arch not in ("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"):
+    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
         raise ValueError(f"Unknown arch: {arch}")
     model = DFineForObjectDetection.from_pretrained(
         str(weights_dir),
@@ -655,13 +677,15 @@ def build_multimodal_dfine(
             flush=True,
         )
 
-    if arch in ("midfusion", "midfusion_rec", "midfusion_rec_v2"):
+    if arch in ("midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
         rec_v = 2 if arch == "midfusion_rec_v2" else (1 if arch == "midfusion_rec" else 0)
         model.model.backbone = PretrainedIRMidFusionBackbone(
             model.model.backbone,
             use_depth_rec=(rec_v > 0),
             rec_version=rec_v,
             grad_ckpt=grad_ckpt,
+            multi_scale_ir=(arch == "midfusion_ms"),
+            mask_ir_border=(arch == "midfusion_clean"),
         )
     else:
         rgb_channels = tuple(model.config.encoder_in_channels)

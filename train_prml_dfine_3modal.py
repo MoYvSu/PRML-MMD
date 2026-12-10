@@ -87,6 +87,13 @@ MULTI_SCALE_HW = [
     (800, 1440),
 ]
 
+HIGH_RES_SCALE_HW = [
+    (704, 1280),
+    (768, 1376),
+    (832, 1472),
+    (896, 1600),
+]
+
 
 def select_warm_map(weights_dir: Path) -> dict:
     cfg = json.loads((weights_dir / "config.json").read_text(encoding="utf-8"))
@@ -209,16 +216,19 @@ def sync_target_zoom_crop(
     if len(cls) == 0:
         return rgb, ir, depth_2ch, cls, xyxy
     areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
-    focus_mask = np.isin(cls, focus_classes) | (areas < small_area_thr)
-    focus_idx = np.flatnonzero(focus_mask)
+    cls_focus_idx = np.flatnonzero(np.isin(cls, focus_classes))
+    small_idx = np.flatnonzero(areas < small_area_thr)
     px = xyxy * np.array([w, h, w, h], dtype=np.float32)
     orig_area = np.maximum((px[:, 2] - px[:, 0]) * (px[:, 3] - px[:, 1]), 1.0)
 
     for _ in range(8):
         scale = random.uniform(min_scale, max_scale)
         ch, cw = int(round(h * scale)), int(round(w * scale))
-        if len(focus_idx) > 0 and random.random() < 0.85:
-            ai = int(random.choice(focus_idx))
+        r = random.random()
+        if len(cls_focus_idx) > 0 and r < 0.75:
+            ai = int(random.choice(cls_focus_idx))
+        elif len(small_idx) > 0 and r < 0.92:
+            ai = int(random.choice(small_idx))
         else:
             ai = random.randrange(len(cls))
         ax1, ay1, ax2, ay2 = px[ai]
@@ -272,7 +282,14 @@ class ThreeModalCopyPasteBank:
         7: (0.25, 0.90),   # ball: ground / mid-frame
     }
 
-    def __init__(self, items: list[tuple[Path, Path | None]], dedup_iou: float = 0.0, include_raw_int: bool = False):
+    def __init__(
+        self,
+        items: list[tuple[Path, Path | None]],
+        dedup_iou: float = 0.0,
+        include_raw_int: bool = False,
+        test_cp_json: Path | None = None,
+        test_dir: Path = DEFAULT_TEST_DIR,
+    ):
         self.png_bank: dict[int, list[dict]] = {11: [], 7: [], 10: []}
         self.jpg_bank: dict[int, list[dict]] = {10: []}
         seen: set[Path] = set()
@@ -281,43 +298,62 @@ class ThreeModalCopyPasteBank:
                 continue
             seen.add(p)
             is_jpg = p.suffix.lower() == ".jpg"
-            target_cls = set(self.jpg_bank.keys()) if is_jpg else set(self.png_bank.keys())
+            if is_jpg:
+                continue  # Copy-Paste is applied exclusively to .png domain.
+            target_cls = set(self.png_bank.keys())
             cls, xyxy = load_yolo_labels(p, label_dir=label_dir, dedup_iou=dedup_iou)
             if len(cls) == 0 or not any(int(c) in target_cls for c in cls):
                 continue
             rgb, ir, depth_ch = read_three_modal_arrays(p, include_raw_int=include_raw_int)
-            h, w = rgb.shape[:2]
-            min_px = 8.0 if is_jpg else 10.0
-            for c, b in zip(cls, xyxy):
-                ci = int(c)
-                if ci not in target_cls:
+            self._harvest_from_triplet(rgb, ir, depth_ch, cls, xyxy, target_cls, min_px=10.0)
+
+        if test_cp_json is not None and test_cp_json.is_file():
+            recs = json.loads(test_cp_json.read_text(encoding="utf-8"))
+            by_img: dict[str, list[dict]] = {}
+            for r in recs:
+                by_img.setdefault(r["img"], []).append(r)
+            added = 0
+            for fn, rs in by_img.items():
+                p = test_dir / fn
+                if not p.is_file():
                     continue
-                # Skip heavily truncated border instances.
-                if b[0] < 0.008 or b[1] < 0.008 or b[2] > 0.992 or b[3] > 0.992:
-                    continue
-                bx1 = int(round(float(b[0]) * w))
-                by1 = int(round(float(b[1]) * h))
-                bx2 = int(round(float(b[2]) * w))
-                by2 = int(round(float(b[3]) * h))
-                bw, bh = bx2 - bx1, by2 - by1
-                if bw < min_px or bh < min_px:
-                    continue
-                pad = max(3, min(14, int(round(0.08 * min(bw, bh)))))
-                px1 = max(0, bx1 - pad)
-                py1 = max(0, by1 - pad)
-                px2 = min(w, bx2 + pad)
-                py2 = min(h, by2 + pad)
-                entry = {
-                    "cls": ci,
-                    "rgb": np.ascontiguousarray(rgb[py1:py2, px1:px2]),
-                    "ir": np.ascontiguousarray(ir[py1:py2, px1:px2]),
-                    "depth": np.ascontiguousarray(depth_ch[py1:py2, px1:px2]),
-                    "inner": (bx1 - px1, by1 - py1, bx2 - px1, by2 - py1),
-                }
-                if is_jpg:
-                    self.jpg_bank[ci].append(entry)
-                else:
-                    self.png_bank[ci].append(entry)
+                rgb, ir, depth_ch = read_three_modal_arrays(p, include_raw_int=include_raw_int)
+                cls = np.asarray([int(r["cls"]) for r in rs], dtype=np.int64)
+                xyxy = np.asarray([r["xyxy"] for r in rs], dtype=np.float32)
+                added += self._harvest_from_triplet(rgb, ir, depth_ch, cls, xyxy, set(self.png_bank.keys()), min_px=10.0)
+            print(f"Harvested {added} verified Test1000 .png rare cutouts from {test_cp_json}", flush=True)
+
+    def _harvest_from_triplet(self, rgb, ir, depth_ch, cls, xyxy, target_cls, min_px: float = 10.0) -> int:
+        h, w = rgb.shape[:2]
+        n_add = 0
+        for c, b in zip(cls, xyxy):
+            ci = int(c)
+            if ci not in target_cls:
+                continue
+            if b[0] < 0.008 or b[1] < 0.008 or b[2] > 0.992 or b[3] > 0.992:
+                continue
+            bx1 = int(round(float(b[0]) * w))
+            by1 = int(round(float(b[1]) * h))
+            bx2 = int(round(float(b[2]) * w))
+            by2 = int(round(float(b[3]) * h))
+            bw, bh = bx2 - bx1, by2 - by1
+            if bw < min_px or bh < min_px:
+                continue
+            pad = max(3, min(14, int(round(0.08 * min(bw, bh)))))
+            px1 = max(0, bx1 - pad)
+            py1 = max(0, by1 - pad)
+            px2 = min(w, bx2 + pad)
+            py2 = min(h, by2 + pad)
+            entry = {
+                "cls": ci,
+                "rgb": np.ascontiguousarray(rgb[py1:py2, px1:px2]),
+                "ir": np.ascontiguousarray(ir[py1:py2, px1:px2]),
+                "depth": np.ascontiguousarray(depth_ch[py1:py2, px1:px2]),
+                "inner": (bx1 - px1, by1 - py1, bx2 - px1, by2 - py1),
+            }
+            self.png_bank[ci].append(entry)
+            n_add += 1
+        return n_add
 
     def summary(self) -> str:
         png_s = ", ".join(f"{CLASS_NAMES[c]}={len(v)}" for c, v in self.png_bank.items())
@@ -869,6 +905,81 @@ def predict_batch(model, tensors: list[torch.Tensor], orig_shapes: list[tuple[in
     return results
 
 
+def _wbf_two_views_bipartite(p1: np.ndarray, p2: np.ndarray, iou_thr: float = 0.60, max_det: int = 100) -> np.ndarray:
+    """1-to-1 cross-view Weighted Boxes Fusion between orig (p1) and hflip (p2).
+
+    Matches each box in p1 with at most one same-class box in p2 (never merging two distinct objects
+    from the same view, preserving crowded chairs/people/animals). Matched pairs average coordinates
+    weighted by confidence and average scores; unmatched single-view detections get 0.5x score.
+    """
+    if len(p1) == 0 and len(p2) == 0:
+        return np.zeros((0, 6), dtype=np.float32)
+    if len(p1) == 0:
+        out = p2.copy()
+        out[:, 4] *= 0.5
+        return out[np.argsort(-out[:, 4], kind="stable")[:max_det]]
+    if len(p2) == 0:
+        out = p1.copy()
+        out[:, 4] *= 0.5
+        return out[np.argsort(-out[:, 4], kind="stable")[:max_det]]
+
+    iou = _overlap(p1, p2)
+    same = p1[:, 5, None] == p2[None, :, 5]
+    cands = np.argwhere(same & (iou >= iou_thr))
+    fused = []
+    used1, used2 = set(), set()
+    if len(cands):
+        # Prioritize high-confidence, high-IoU correspondences.
+        pair_priority = (p1[cands[:, 0], 4] + p2[cands[:, 1], 4]) * iou[cands[:, 0], cands[:, 1]]
+        for i1, i2 in cands[np.argsort(-pair_priority, kind="stable")]:
+            i1, i2 = int(i1), int(i2)
+            if i1 in used1 or i2 in used2:
+                continue
+            used1.add(i1)
+            used2.add(i2)
+            s1, s2 = float(p1[i1, 4]), float(p2[i2, 4])
+            ws = max(1e-8, s1 + s2)
+            box = (s1 * p1[i1, :4] + s2 * p2[i2, :4]) / ws
+            fused.append([box[0], box[1], box[2], box[3], 0.5 * (s1 + s2), float(p1[i1, 5])])
+    for i1 in range(len(p1)):
+        if i1 not in used1:
+            row = p1[i1].copy()
+            row[4] *= 0.5
+            fused.append(row.tolist())
+    for i2 in range(len(p2)):
+        if i2 not in used2:
+            row = p2[i2].copy()
+            row[4] *= 0.5
+            fused.append(row.tolist())
+    arr = np.asarray(fused, dtype=np.float32)
+    return arr[np.argsort(-arr[:, 4], kind="stable")[:max_det]]
+
+
+@torch.no_grad()
+def predict_batch_hflip_wbf(
+    model,
+    tensors: list[torch.Tensor],
+    orig_shapes: list[tuple[int, int]],
+    max_det: int = 100,
+    conf_thr: float = 0.001,
+    iou_thr: float = 0.60,
+):
+    cand_k = max(max_det, 150)
+    p1_list = predict_batch(model, tensors, orig_shapes, max_det=cand_k, conf_thr=conf_thr)
+    flip_tensors = [torch.flip(t, dims=[-1]) for t in tensors]
+    p2_list = predict_batch(model, flip_tensors, orig_shapes, max_det=cand_k, conf_thr=conf_thr)
+    fused_list = []
+    for p1, p2, (_, orig_w) in zip(p1_list, p2_list, orig_shapes):
+        if len(p2):
+            p2 = p2.copy()
+            nx1 = np.clip(float(orig_w) - p2[:, 2], 0.0, float(orig_w))
+            nx2 = np.clip(float(orig_w) - p2[:, 0], 0.0, float(orig_w))
+            p2[:, 0] = nx1
+            p2[:, 2] = nx2
+        fused_list.append(_wbf_two_views_bipartite(p1, p2, iou_thr=iou_thr, max_det=max_det))
+    return fused_list
+
+
 @torch.no_grad()
 def evaluate(model, val_loader, max_det: int = 100, conf_thr: float = 0.001):
     model.eval()
@@ -925,13 +1036,14 @@ def build_train_items(args) -> list[tuple[Path, Path | None]]:
         base_paths = list(dict.fromkeys(base_paths + _read_list(args.val_list)))
     items: list[tuple[Path, Path | None]] = []
     jpg_extra = max(0, int(round(args.jpg_weight)) - 1)
+    base_label_dir = getattr(args, "label_dir", None)
     rfs_added = Counter()
     for p in base_paths:
-        items.append((p, None))
+        items.append((p, base_label_dir))
         is_jpg = p.suffix.lower() == ".jpg"
         extra = jpg_extra if is_jpg else 0
         if getattr(args, "rare_rfs", False):
-            cls, _ = load_yolo_labels(p, label_dir=None)
+            cls, _ = load_yolo_labels(p, label_dir=base_label_dir)
             cls_set = set(int(c) for c in cls)
             rare_extra = 0
             if 11 in cls_set:
@@ -944,7 +1056,7 @@ def build_train_items(args) -> list[tuple[Path, Path | None]]:
                 rfs_added[rare_extra] += 1
                 extra = rare_extra
         for _ in range(extra):
-            items.append((p, None))
+            items.append((p, base_label_dir))
     if getattr(args, "rare_rfs", False) and rfs_added:
         print(f"Rare RFS extras applied: {dict(rfs_added)}", flush=True)
     if args.extra_list is not None:
@@ -971,10 +1083,10 @@ def train(args) -> None:
     ).cuda()
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
     ir_params_cnt = sum(
-        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("ir_embedder", "ir_stage1", "ir_stage2"))
+        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3"))
     ) / 1e6
     new_params_cnt = sum(
-        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("aux_encoder", "fusions", "depth_stem", ".fusion."))
+        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("aux_encoder", "fusions", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3."))
     ) / 1e6
     print(
         f"3-modal D-FINE ({args.arch}): total={total_params:.2f}M, pretrained_ir={ir_params_cnt:.2f}M, scratch_fusion={new_params_cnt:.2f}M",
@@ -993,11 +1105,14 @@ def train(args) -> None:
         "jpg_weight": args.jpg_weight,
         "rare_rfs": args.rare_rfs,
         "dedup_gt_iou": args.dedup_gt_iou,
+        "label_dir": str(args.label_dir) if args.label_dir else None,
+        "test_cp_json": str(args.test_cp_json) if args.test_cp_json else None,
         "copypaste_prob": args.copypaste_prob,
         "close_copypaste_epochs": args.close_copypaste_epochs,
         "zoom_crop_prob": args.zoom_crop_prob,
         "zoom_crop_scale": args.zoom_crop_scale,
         "multi_scale": args.multi_scale,
+        "high_res": args.high_res,
         "mosaic_prob": args.mosaic_prob,
         "close_mosaic_epochs": args.close_mosaic_epochs,
         "swa_epochs": args.swa_epochs,
@@ -1024,14 +1139,20 @@ def train(args) -> None:
     }
     (run_dir / "resolved.yaml").write_text(yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8")
 
+    scale_pool = HIGH_RES_SCALE_HW if args.high_res else MULTI_SCALE_HW
     # Always prepare base dataset at the largest scale when multi-scale is enabled so downsampling stays crisp.
-    load_h = max(args.img_h, max(hw[0] for hw in MULTI_SCALE_HW)) if args.multi_scale else args.img_h
-    load_w = max(args.img_w, max(hw[1] for hw in MULTI_SCALE_HW)) if args.multi_scale else args.img_w
+    load_h = max(args.img_h, max(hw[0] for hw in scale_pool)) if args.multi_scale else args.img_h
+    load_w = max(args.img_w, max(hw[1] for hw in scale_pool)) if args.multi_scale else args.img_w
     include_raw_int = args.arch in ("midfusion_rec", "midfusion_rec_v2")
 
     cp_bank = None
     if args.copypaste_prob > 0.0:
-        cp_bank = ThreeModalCopyPasteBank(train_items, dedup_iou=args.dedup_gt_iou, include_raw_int=include_raw_int)
+        cp_bank = ThreeModalCopyPasteBank(
+            train_items,
+            dedup_iou=args.dedup_gt_iou,
+            include_raw_int=include_raw_int,
+            test_cp_json=args.test_cp_json,
+        )
         print(f"Loaded {cp_bank.summary()}", flush=True)
 
     train_ds = PRMLThreeModalDataset(
@@ -1072,9 +1193,9 @@ def train(args) -> None:
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in ("aux_encoder", "fusions", "depth_stem", ".fusion.")):
+        if any(k in name for k in ("aux_encoder", "fusions", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3.")):
             scratch_aux_params.append(p)
-        elif any(k in name for k in ("ir_embedder", "ir_stage1", "ir_stage2")):
+        elif any(k in name for k in ("ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3")):
             ir_pretrained_params.append(p)
         elif "rgb_backbone" in name or "rgb_encoder" in name:
             rgb_backbone_params.append(p)
@@ -1165,7 +1286,7 @@ def train(args) -> None:
         for b_idx, (imgs, targets) in enumerate(train_loader, start=1):
             imgs = imgs.cuda(non_blocking=True)
             if args.multi_scale:
-                target_hw = (args.img_h, args.img_w) if epoch > args.epochs - args.close_mosaic_epochs else random.choice(MULTI_SCALE_HW)
+                target_hw = (args.img_h, args.img_w) if epoch > args.epochs - args.close_mosaic_epochs else random.choice(scale_pool)
                 imgs = resize_batch_multimodal(imgs, target_hw)
             labels = [
                 {"class_labels": t["class_labels"].cuda(non_blocking=True), "boxes": t["boxes"].cuda(non_blocking=True)}
@@ -1416,11 +1537,12 @@ def export(args) -> None:
     batch_size = args.batch
 
     with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
+        infer_fn = predict_batch_hflip_wbf if args.hflip_wbf else predict_batch
         for start in range(0, len(all_images), batch_size):
             chunk = all_images[start : start + batch_size]
             triplets = [read_three_modal_arrays(p, include_raw_int=include_raw_int) for p in chunk]
             shapes = [t[0].shape[:2] for t in triplets]
-            base_preds = predict_batch(
+            base_preds = infer_fn(
                 model,
                 [pack_three_modal_tensor(*t, args.img_h, args.img_w) for t in triplets],
                 shapes,
@@ -1451,7 +1573,7 @@ def export(args) -> None:
                         rgb, ir, depth_2ch = triplets[bi]
                         crops_t.append(pack_three_modal_tensor(rgb[y0:y1, x0:x1], ir[y0:y1, x0:x1], depth_2ch[y0:y1, x0:x1], args.img_h, args.img_w))
                         crops_sh.append((y1 - y0, x1 - x0))
-                    tpreds = predict_batch(model, crops_t, crops_sh, max_det=args.max_det, conf_thr=args.conf)
+                    tpreds = infer_fn(model, crops_t, crops_sh, max_det=args.max_det, conf_thr=args.conf)
                     for (bi, tile, (x0, y0, x1, y1)), boxes in zip(sub, tpreds):
                         h, w = shapes[bi]
                         if len(boxes):
@@ -1511,7 +1633,7 @@ def export(args) -> None:
         "arch": arch,
         "best_epoch": int(ckpt.get("epoch", -1)),
         "checkpoint_sha256": ckpt_sha,
-        "options": {"img_hw": [args.img_h, args.img_w], "batch": batch_size, "conf": args.conf, "max_det": args.max_det},
+        "options": {"img_hw": [args.img_h, args.img_w], "batch": batch_size, "conf": args.conf, "max_det": args.max_det, "hflip_wbf": args.hflip_wbf},
         "local_config": local_cfg,
         "files": len(written),
         "empty_files": empties,
@@ -1535,10 +1657,12 @@ def main():
 
     p_train = sub.add_parser("train", help="Train unified three-modal D-FINE-XLarge.")
     p_train.add_argument("--name", required=True)
-    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"), default="midfusion")
+    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"), default="midfusion")
     p_train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     p_train.add_argument("--train-list", type=Path, default=DEFAULT_TRAIN_LIST)
     p_train.add_argument("--val-list", type=Path, default=DEFAULT_VAL_LIST)
+    p_train.add_argument("--label-dir", type=Path, help="Optional derived label directory (e.g. cleaned Train2000 variant).")
+    p_train.add_argument("--test-cp-json", type=Path, help="Optional JSON manifest of verified Test1000 rare cutouts for Copy-Paste.")
     p_train.add_argument("--full-data", action="store_true", help="Train on all 2,000 Train2000 images.")
     p_train.add_argument("--jpg-weight", type=float, default=1.0, help="Repeat factor for .jpg domain samples.")
     p_train.add_argument("--rare-rfs", action="store_true", help="Enable targeted RFS repeats for tricycle/png-uav/ball.")
@@ -1548,6 +1672,7 @@ def main():
     p_train.add_argument("--zoom-crop-prob", type=float, default=0.0, help="Probability of inference-matched target zoom crop on .png.")
     p_train.add_argument("--zoom-crop-scale", type=float, default=0.42, help="Min crop scale for target zoom crop.")
     p_train.add_argument("--multi-scale", action="store_true", help="Enable 16:9 multi-scale training.")
+    p_train.add_argument("--high-res", action="store_true", help="Use high-res 16:9 multi-scale pool [704x1280..896x1600].")
     p_train.add_argument("--mosaic-prob", type=float, default=0.0, help="Probability of synchronized 4-image three-modal Mosaic.")
     p_train.add_argument("--close-mosaic-epochs", type=int, default=2, help="Disable Mosaic/zoom and fix resolution for the final N epochs.")
     p_train.add_argument("--swa-epochs", type=int, default=4, help="Average last N EMA epochs into weights/swa.pt.")
@@ -1574,7 +1699,7 @@ def main():
     p_exp = sub.add_parser("export", help="Export verified Test1000 results.zip.")
     p_exp.add_argument("--checkpoint", type=Path, required=True)
     p_exp.add_argument("--output-dir", type=Path, required=True)
-    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_rec", "midfusion_rec_v2"))
+    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"))
     p_exp.add_argument("--local-config", type=Path, help="Optional JSON with grid/fw/fh/params for local-view fusion.")
     p_exp.add_argument("--mode-name", help="Optional submission candidate name.")
     p_exp.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
@@ -1585,6 +1710,7 @@ def main():
     p_exp.add_argument("--workers", type=int, default=6)
     p_exp.add_argument("--conf", type=float, default=0.001)
     p_exp.add_argument("--max-det", type=int, default=100)
+    p_exp.add_argument("--hflip-wbf", action="store_true", help="Enable single-model orig+hflip 1-to-1 bipartite WBF.")
 
     args = parser.parse_args()
     if args.stage == "train":

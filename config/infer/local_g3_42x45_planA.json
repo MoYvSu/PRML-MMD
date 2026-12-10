@@ -1,0 +1,17 @@
+{
+  "name": "g3_42x45_planA",
+  "grid": 3,
+  "fw": 0.42,
+  "fh": 0.45,
+  "params": {
+    "small_area": 0.016,
+    "match_iou": 0.5,
+    "match_min_local_score": 0.05,
+    "score_boost_weight": 0.6,
+    "position_weight": 0.75,
+    "pos_mode": "higher",
+    "new_box_area": 0.004,
+    "new_box_min_local_score": 0.22,
+    "new_box_score_scale": 0.75
+  }
+}
