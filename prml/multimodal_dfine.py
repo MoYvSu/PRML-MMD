@@ -612,6 +612,93 @@ class PretrainedIRMidFusionBackbone(nn.Module):
         return [round(self.fusion.last_rel_energy, 4), 0.0, 0.0]
 
 
+class SpatialRGBIRFusion(nn.Module):
+    """Non-zero spatially adaptive convex fusion between full RGB and full IR feature maps.
+
+    Starts at softmax([init_rgb_bias, 0]) ~= [0.85, 0.15] so IR receives immediate gradient,
+    and automatically falls back to 100% of the surviving modality on black IR borders or
+    when RGB/IR is dropped during anti-laziness modality dropout.
+    """
+
+    def __init__(self, channels: int, gate_dim: int = 64, init_rgb_bias: float = 1.73):
+        super().__init__()
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(channels * 2, gate_dim, kernel_size=1, bias=False),
+            nn.GroupNorm(8, gate_dim),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(gate_dim, 2, kernel_size=1, bias=True),
+        )
+        nn.init.zeros_(self.gate_net[-1].weight)
+        with torch.no_grad():
+            self.gate_net[-1].bias.copy_(torch.tensor([init_rgb_bias, 0.0]))
+        self.last_ir_weight = 0.15
+
+    def forward(self, f_rgb: torch.Tensor, f_ir: torch.Tensor, rgb_valid: torch.Tensor, ir_valid: torch.Tensor) -> torch.Tensor:
+        hw = f_rgb.shape[-2:]
+        m_rgb = nn.functional.interpolate(rgb_valid.float(), size=hw, mode="area") > 0.05
+        m_ir = nn.functional.interpolate(ir_valid.float(), size=hw, mode="area") > 0.05
+        fr = f_rgb * m_rgb.to(f_rgb.dtype)
+        fi = f_ir * m_ir.to(f_ir.dtype)
+        logits = self.gate_net(torch.cat([fr, fi], dim=1)).float()
+        l_rgb = logits[:, 0:1].masked_fill((~m_rgb) & m_ir, -1e4)
+        l_ir = logits[:, 1:2].masked_fill((~m_ir) & m_rgb, -1e4)
+        weights = torch.softmax(torch.cat([l_rgb, l_ir], dim=1), dim=1).to(f_rgb.dtype)
+        with torch.no_grad():
+            both = m_rgb & m_ir
+            if both.any():
+                self.last_ir_weight = float(weights[:, 1:2][both].float().mean())
+        return weights[:, 0:1] * fr + weights[:, 1:2] * fi
+
+
+class DualRGBIRBackbone(nn.Module):
+    """True dual-backbone RGB+IR HGNetv2-X fused at S2/S3/S4 with zero Depth dead weight."""
+
+    def __init__(self, rgb_encoder: nn.Module, grad_ckpt: bool = False):
+        super().__init__()
+        self.rgb_encoder = rgb_encoder
+        self.ir_encoder = copy.deepcopy(rgb_encoder)
+        self.grad_ckpt = grad_ckpt
+        hg = rgb_encoder.model
+        with torch.no_grad():
+            probe = torch.zeros(1, 3, 64, 64)
+            s1 = hg.encoder.stages[0](hg.embedder(probe))
+            s2 = hg.encoder.stages[1](s1)
+            s3 = hg.encoder.stages[2](s2)
+            s4 = hg.encoder.stages[3](s3)
+            chans = (s2.shape[1], s3.shape[1], s4.shape[1])
+        self.fusions = nn.ModuleList([SpatialRGBIRFusion(c, gate_dim=64, init_rgb_bias=1.73) for c in chans])
+
+    def _run_mod(self, mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        if self.grad_ckpt and self.training and x.requires_grad:
+            return torch.utils.checkpoint.checkpoint(mod, x, use_reentrant=False)
+        return mod(x)
+
+    def _forward_hg(self, enc: nn.Module, x: torch.Tensor):
+        hg = enc.model
+        s0 = hg.embedder(x)
+        s1 = self._run_mod(hg.encoder.stages[0], s0)
+        s2 = self._run_mod(hg.encoder.stages[1], s1)
+        s3 = self._run_mod(hg.encoder.stages[2], s2)
+        s4 = self._run_mod(hg.encoder.stages[3], s3)
+        return (s2, s3, s4)
+
+    def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
+        rgb, ir = pixel_values[:, 0:3], pixel_values[:, 3:6]
+        rgb_valid = (rgb.amax(dim=1, keepdim=True) > 0.005).to(rgb.dtype)
+        ir_valid = (ir.amax(dim=1, keepdim=True) > 0.015).to(rgb.dtype)
+        rgb_feats = self._forward_hg(self.rgb_encoder, rgb)
+        ir_feats = self._forward_hg(self.ir_encoder, ir)
+        out = []
+        for f_rgb, f_ir, fuse in zip(rgb_feats, ir_feats, self.fusions):
+            fused = fuse(f_rgb, f_ir, rgb_valid, ir_valid)
+            mask = nn.functional.interpolate(pixel_mask[None].float(), size=fused.shape[-2:]).to(torch.bool)[0]
+            out.append((fused, mask))
+        return out
+
+    def injection_energies(self):
+        return [round(f.last_ir_weight, 4) for f in self.fusions]
+
+
 def build_multimodal_dfine(
     weights_dir: Path,
     num_labels: int = 12,
@@ -619,14 +706,8 @@ def build_multimodal_dfine(
     arch: str = "zeroconv",
     grad_ckpt: bool = False,
 ):
-    """Load pretrained D-FINE-XLarge and wrap its backbone for three-modal input.
-
-    arch="zeroconv": randomly initialized IR+depth pyramid injected at stride 8/16/32 (previous run).
-    arch="midfusion": pretrained IR copy of stem + stages 1-2, tiny depth stem, fusion inside the backbone.
-    arch="midfusion_rec": midfusion with v1 hard Gray-code bit-plane DepthRECStem (9ch input).
-    arch="midfusion_rec_v2": midfusion with valid-masked soft bit-wave DepthRECStemV2 + DecoupledMidFusion (9ch).
-    """
-    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
+    """Load pretrained D-FINE-XLarge and wrap its backbone for multi-modal input."""
+    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"):
         raise ValueError(f"Unknown arch: {arch}")
     model = DFineForObjectDetection.from_pretrained(
         str(weights_dir),
@@ -677,7 +758,9 @@ def build_multimodal_dfine(
             flush=True,
         )
 
-    if arch in ("midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
+    if arch == "rgbir_dual":
+        model.model.backbone = DualRGBIRBackbone(model.model.backbone, grad_ckpt=grad_ckpt)
+    elif arch in ("midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
         rec_v = 2 if arch == "midfusion_rec_v2" else (1 if arch == "midfusion_rec" else 0)
         model.model.backbone = PretrainedIRMidFusionBackbone(
             model.model.backbone,

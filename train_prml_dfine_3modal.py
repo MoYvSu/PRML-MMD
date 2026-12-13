@@ -319,7 +319,7 @@ class ThreeModalCopyPasteBank:
                     continue
                 rgb, ir, depth_ch = read_three_modal_arrays(p, include_raw_int=include_raw_int)
                 cls = np.asarray([int(r["cls"]) for r in rs], dtype=np.int64)
-                xyxy = np.asarray([r["xyxy"] for r in rs], dtype=np.float32)
+                xyxy = np.asarray([r.get("xyxy", r.get("xyxy_norm")) for r in rs], dtype=np.float32)
                 added += self._harvest_from_triplet(rgb, ir, depth_ch, cls, xyxy, set(self.png_bank.keys()), min_px=10.0)
             print(f"Harvested {added} verified Test1000 .png rare cutouts from {test_cp_json}", flush=True)
 
@@ -586,6 +586,8 @@ class PRMLThreeModalDataset(Dataset):
         copypaste_prob: float = 0.0,
         zoom_crop_prob: float = 0.0,
         zoom_crop_scale: float = 0.42,
+        rgb_drop_prob: float = 0.0,
+        ir_drop_prob: float = 0.10,
     ):
         self.items = items
         self.img_h = img_h
@@ -599,6 +601,8 @@ class PRMLThreeModalDataset(Dataset):
         self.copypaste_prob = copypaste_prob if train else 0.0
         self.zoom_crop_prob = zoom_crop_prob if train else 0.0
         self.zoom_crop_scale = zoom_crop_scale
+        self.rgb_drop_prob = rgb_drop_prob if train else 0.0
+        self.ir_drop_prob = ir_drop_prob if train else 0.0
         self.min_crop_scale = 0.60
         self.p_crop = 0.70
 
@@ -718,11 +722,17 @@ class PRMLThreeModalDataset(Dataset):
             tensor = pack_three_modal_tensor(rgb, ir, depth_2ch, self.img_h, self.img_w)
 
         if self.train:
-            if random.random() < 0.10:
+            r_mod = random.random()
+            if self.rgb_drop_prob > 0.0 and r_mod < self.rgb_drop_prob:
+                tensor[0:3].zero_()
+            elif r_mod < self.rgb_drop_prob + self.ir_drop_prob:
                 tensor[3:6].zero_()
             if random.random() < 0.15:
                 tensor[6:].zero_()
         else:
+            if self.ablation == "ir_only":
+                tensor[0:3].zero_()
+                tensor[6:].zero_()
             if self.ablation in ("no_ir", "rgb_only"):
                 tensor[3:6].zero_()
             if self.ablation in ("no_depth", "rgb_only"):
@@ -1083,7 +1093,7 @@ def train(args) -> None:
     ).cuda()
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
     ir_params_cnt = sum(
-        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3"))
+        p.numel() for n, p in model.named_parameters() if any(k in n for k in ("ir_encoder", "ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3"))
     ) / 1e6
     new_params_cnt = sum(
         p.numel() for n, p in model.named_parameters() if any(k in n for k in ("aux_encoder", "fusions", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3."))
@@ -1167,6 +1177,8 @@ def train(args) -> None:
         copypaste_prob=args.copypaste_prob,
         zoom_crop_prob=args.zoom_crop_prob,
         zoom_crop_scale=args.zoom_crop_scale,
+        rgb_drop_prob=args.rgb_drop_prob,
+        ir_drop_prob=args.ir_drop_prob,
     )
     val_ds = PRMLThreeModalDataset(
         val_items, args.img_h, args.img_w, train=False, ablation="full", include_raw_int=include_raw_int
@@ -1195,7 +1207,7 @@ def train(args) -> None:
             continue
         if any(k in name for k in ("aux_encoder", "fusions", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3.")):
             scratch_aux_params.append(p)
-        elif any(k in name for k in ("ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3")):
+        elif any(k in name for k in ("ir_encoder", "ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3")):
             ir_pretrained_params.append(p)
         elif "rgb_backbone" in name or "rgb_encoder" in name:
             rgb_backbone_params.append(p)
@@ -1271,11 +1283,15 @@ def train(args) -> None:
             train_ds.zoom_crop_prob = 0.0
             train_ds.min_crop_scale = 0.78
             train_ds.p_crop = 0.40
+            train_ds.rgb_drop_prob = 0.0
+            train_ds.ir_drop_prob = min(args.ir_drop_prob, 0.05)
         else:
             train_ds.mosaic_prob = args.mosaic_prob
             train_ds.zoom_crop_prob = args.zoom_crop_prob
             train_ds.min_crop_scale = 0.60
             train_ds.p_crop = 0.70
+            train_ds.rgb_drop_prob = args.rgb_drop_prob
+            train_ds.ir_drop_prob = args.ir_drop_prob
 
         model.train()
         loss_sum = 0.0
@@ -1409,7 +1425,8 @@ def train(args) -> None:
         ckpt = torch.load(run_dir / "weights/best.pt", map_location="cpu", weights_only=False)
         ema.ema.load_state_dict(ckpt["model_state_dict"], strict=True)
         ablation_report = {}
-        for mode in ("full", "no_ir", "no_depth", "rgb_only"):
+        ab_modes = ("full", "rgb_only", "ir_only") if args.arch == "rgbir_dual" else ("full", "no_ir", "no_depth", "rgb_only")
+        for mode in ab_modes:
             ab_ds = PRMLThreeModalDataset(
                 val_items, args.img_h, args.img_w, train=False, ablation=mode, include_raw_int=include_raw_int
             )
@@ -1500,6 +1517,28 @@ def fuse_local_tiles(base, local_map, h, w, g, p, max_det=100):
     if extras:
         out = np.concatenate([out, *extras], axis=0)
     return out[np.argsort(-out[:, 4], kind="stable")[:max_det]]
+
+
+def apply_export_postproc(pred: np.ndarray, min_side: float = 0.0, nms_iou: float = 1.0, max_det: int = 100) -> np.ndarray:
+    if len(pred) == 0:
+        return pred
+    out = pred
+    if min_side > 0.0:
+        mx = np.maximum(out[:, 2] - out[:, 0], out[:, 3] - out[:, 1])
+        out = out[mx >= min_side]
+    if nms_iou < 1.0 and len(out) > 1:
+        order = np.argsort(-out[:, 4], kind="stable")
+        out = out[order]
+        keep_idx = []
+        suppressed = np.zeros(len(out), dtype=bool)
+        iou_m = _overlap(out, out)
+        for i in range(len(out)):
+            if suppressed[i]:
+                continue
+            keep_idx.append(i)
+            suppressed |= (out[:, 5] == out[i, 5]) & (iou_m[i] >= nms_iou)
+        out = out[keep_idx]
+    return out[:max_det]
 
 
 @torch.no_grad()
@@ -1596,6 +1635,8 @@ def export(args) -> None:
                     pred = fuse_local_tiles(base_preds[bi], local_maps[bi], h, w, int(local_cfg["grid"]), local_cfg["params"], max_det=args.max_det)
                 else:
                     pred = base_preds[bi]
+                if getattr(args, "min_side", 0.0) > 0.0 or getattr(args, "nms_iou", 1.0) < 1.0:
+                    pred = apply_export_postproc(pred, min_side=float(args.min_side), nms_iou=float(args.nms_iou), max_det=args.max_det)
 
                 if len(pred):
                     corners = np.clip(pred[:, :4] / np.array([w, h, w, h], dtype=np.float32), 0.0, 1.0)
@@ -1657,7 +1698,9 @@ def main():
 
     p_train = sub.add_parser("train", help="Train unified three-modal D-FINE-XLarge.")
     p_train.add_argument("--name", required=True)
-    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"), default="midfusion")
+    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"), default="midfusion")
+    p_train.add_argument("--rgb-drop-prob", type=float, default=0.0, help="Anti-laziness RGB modality dropout prob (mutually exclusive with IR drop).")
+    p_train.add_argument("--ir-drop-prob", type=float, default=0.10, help="IR modality dropout prob.")
     p_train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     p_train.add_argument("--train-list", type=Path, default=DEFAULT_TRAIN_LIST)
     p_train.add_argument("--val-list", type=Path, default=DEFAULT_VAL_LIST)
@@ -1699,7 +1742,7 @@ def main():
     p_exp = sub.add_parser("export", help="Export verified Test1000 results.zip.")
     p_exp.add_argument("--checkpoint", type=Path, required=True)
     p_exp.add_argument("--output-dir", type=Path, required=True)
-    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"))
+    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"))
     p_exp.add_argument("--local-config", type=Path, help="Optional JSON with grid/fw/fh/params for local-view fusion.")
     p_exp.add_argument("--mode-name", help="Optional submission candidate name.")
     p_exp.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
@@ -1711,6 +1754,8 @@ def main():
     p_exp.add_argument("--conf", type=float, default=0.001)
     p_exp.add_argument("--max-det", type=int, default=100)
     p_exp.add_argument("--hflip-wbf", action="store_true", help="Enable single-model orig+hflip 1-to-1 bipartite WBF.")
+    p_exp.add_argument("--min-side", type=float, default=0.0, help="Drop predicted boxes with max(bw_px, bh_px) < min_side.")
+    p_exp.add_argument("--nms-iou", type=float, default=1.0, help="Optional high-IoU same-class NMS threshold (e.g. 0.85).")
 
     args = parser.parse_args()
     if args.stage == "train":
