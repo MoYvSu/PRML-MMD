@@ -60,7 +60,8 @@
    - 在 `S2 / S3 / S4` 三尺度执行非零初始化融合（初始 `0.85·RGB + 0.15·IR`），遇到 IR 全黑边或通道缺失时自动 100% 平滑回退至 RGB。
 3. **抗偷懒互斥模态丢弃（Anti-Laziness Modality Dropout）**：
    - 此前 `midfusion` 存在严重“模态偷懒”（IR 分支输出能量 `auxE ≈ 0.005`，模型完全依赖 RGB）。
-   - 训练中设置 `--rgb-drop-prob 0.22 --ir-drop-prob 0.15`（互斥丢弃，末 4 轮 SWA 窗口线性退火至 `0.0 / 0.05`），迫使网络真正学会用 IR 独立检测。结果 `auxE` 跃升至 **`0.10 ~ 0.20`**！
+   - 训练中设置 `--rgb-drop-prob 0.22 --ir-drop-prob 0.15`（互斥丢弃，末 4 轮 SWA 窗口切换至 `0.0 / 0.05`），迫使网络真正学会用 IR 独立检测。结果 `auxE` 跃升至 **`0.10 ~ 0.20`**！
+   - > **2026-12-13 审计补充**：后续新训练建议修复 `prml/multimodal_dfine.py` L688 的 `ir_valid = (ir.amax > 0.015)`（改为仅整图全零回退或仅屏蔽左右几何黑边，避免误杀冷天空），并将末 4 轮模态丢弃改为平滑退火；详见 [`docs/AUDIT_REPLY_1213.md`](AUDIT_REPLY_1213.md)。
 4. **2,000 图无泄漏 5 折 OOF 实证（`1211_rgbir_cv5_f{0..4}` `swa.pt`）**：
    - **5/5 折全部录得 IR 正增益**（`f0 +0.0199`, `f1 +0.0097`, `f2 +0.0045`, `f3 +0.0064`, `f4 +0.0206`）；
    - **2,000 图 Pooled OOF**：`RGB-only(G) = 0.52320` → **`Full RGB+IR(G) = 0.53558 (+0.01238)`** → **`Full Local = 0.54041`** → **`+ 后处理 = 0.54151 (+0.00110)`**；
@@ -188,23 +189,14 @@ python train_prml_dfine_3modal.py export \
 
 当前 `D-FINE-XLarge`（CNN 骨干 `HGNetv2-X`）单架构 5 折已在 `0.602` 附近饱和。**冲击 Top 5（`0.62+`）最干净、胜率最高的四条路线如下**：
 
-### 优先级 1：跨架构 ViT + CNN 融合 — **`DEIMv2-DINOv3-X` (`rgbir_dual`)**（最高预期 `+0.015 ~ +0.025`）
-- **为什么是它**：
-  - 它是目前公开可用的**最强真 ViT 检测器之一**（Meta `DINOv3-ViT` 骨干 + 3 尺度 Spatial Tuning Adapter `S2/S3/S4`（**具备 stride-8 小目标能力**，彻底规避了 `RF-DETR-Large` 单尺度 `P4` 的致命缺陷）+ D-FINE FDR 解码器，COCO `57.8% AP`）。
-  - 权重 `../weights/deimv2-dinov3-x-coco` **已下载在服务器上**，且原生兼容当前 `transformers 5.27.0`。
-- **实施与避坑要点**：
-  1. 复用 `SpatialRGBIRFusion` 思想，给 `DEIMv2` 接入双路 `RGB+IR` 骨干与 `rgb_drop=0.22 / ir_drop=0.15`。
-  2. **关键踩坑提醒**：加载配置时**必须先设置 `cfg.eval_size = None; cfg.anchor_image_size = None` 且 `use_kernels=False`**；使用标准 ImageNet 均值方差归一化；由于预训练 2D RoPE 是在正方形 `640×640` 上学的（零样本直接推 `704×1280` 只有 `0.068`），必须以 `704×1280` 微调约 20 轮让 RoPE 充分适配 16:9。
-  3. **推进节奏**：先单跑 `fold_0`（约 1.5~2h），验证单折 `≥0.55` 且与 `1211_rgbir_cv5_f0` WBF 融合有明显正向增益后，再跑满 5 折与现有 `D-FINE` 5 折做跨架构 WBF！
+### 优先级 1：12/12 全语义热启动 — **`dfine-xlarge-obj365` (`rgbir_dual`)**（最高确定性 `+0.010 ~ +0.018`）
+- **为什么是它**：当前 `dfine-xlarge-obj2coco` 仅覆盖 COCO 的 9/12 类，最难且权重占 `3/12` 的 **`garbage can / uav / tricycle`** 分类头全是随机初始化，且 `ball / sign` 也仅各映射 1 个 COCO 类。
+- **实施极其省力**：HuggingFace 官方提供 `ustc-community/dfine-xlarge-obj365`（Objects365 365 类预训练），且 **`OBJ365_WARM_MAP`（12/12 全映射）已经写好在 [`train_prml_dfine_3modal.py`](../train_prml_dfine_3modal.py#L68-L103) 中**！下载权重并确认 `id2label` 为 1-indexed 后直接用 `--weights ../weights/dfine-xlarge-obj365`（配合修复版 `ir_valid`）跑 `fold_0` 对照，有效后跑满 5 折与 `obj2coco` 版做跨预训练 WBF。
 
-### 优先级 2：12/12 全语义热启动 — **`dfine-xlarge-obj365` (`rgbir_dual`)**（预期 `+0.008 ~ +0.015`）
-- **为什么是它**：当前 `dfine-xlarge-obj2coco` 仅覆盖 COCO 的 9/12 类，最难且权重占 `3/12` 的 **`garbage can / uav / tricycle`** 分类头全是随机初始化！
-- **实施极其省力**：HuggingFace 官方提供 `ustc-community/dfine-xlarge-obj365`（Objects365 365 类预训练），且 **`OBJ365_WARM_MAP`（12/12 全映射）已经写好在 [`train_prml_dfine_3modal.py`](../train_prml_dfine_3modal.py#L68-L103) 中**！下载权重后直接用 `--weights ../weights/dfine-xlarge-obj365` 跑 `fold_0` 对照即可，同样在 100% 原始 `Train2000/labels` 上训练，还能和 `obj2coco` 版做预训练多样性 WBF。
+### 优先级 2：真跨架构 ViT + CNN 融合 — **健康版 `DEIMv2-DINOv3-X` 或其他异构骨干**（冲击 `0.625+`）
+- **⚠️ 2026-12-13 实测预警**：服务器上已有的 `../weights/deimv2-dinov3-x-coco`（社区 `alessioarcara` 转权）在原生 `640×640` 上零样本 9 类仅 `0.2228`（同期 D-FINE 为 `0.3609`，见 [`docs/data_output_audit.md`](data_output_audit.md#L127)），**疑似权重损坏，切勿直接盲训！**
+- **正确推进方式**：先排查 `alessioarcara` 转换问题或拉取官方 `Intellindust-AI-Lab/DEIMv2` 权重验证零样本健康度（9 类 `≥0.35`），确认健康后再接双路 `RGB+IR` 跑 `fold_0`；若官方权重适配成本过高，可同步评估原生 HF 异构架构（如 `RT-DETRv2-R101`）。
 
-### 优先级 3：纯净版高分辨率 `832×1472` `D-FINE rgbir_dual` 5 折（多尺度 WBF，预期 `+0.005 ~ +0.010`）
-- **实证依据**：Stage B 实验虽然因混入人工修标导致 `rare3` 崩盘，但在 `dense9` 上证明了 `--high-res`（`[704×1280 .. 896×1600]`，推理 `832×1472`）在 **7/9 常规类稳定领先**（`garbage_can +0.010, person +0.008, sign +0.005`）。
-- **实施**：严格去掉 `--label-dir` 和 `--test-cp-json`，在 **100% 原始 `Train2000/labels`** 上重跑 `--high-res --img-h 832 --img-w 1472`，然后与现有 `704×1280` 5 折做跨分辨率 WBF（天然规避单模型嵌套 TTA 的稀释问题）。
-
-### 优先级 4：精细化 OOF 后处理与第二 CNN 骨干（锦上添花）
-- **按类别 OOF 标定 WBF 参数**：基于 2,000 图 OOF 网格搜索不同类别的 `wbf_iou`（密集小目标 vs 大目标）与不同架构间的融合权重（切忌在 `Test1000` 上盲调）。
-- **第二 CNN 架构候选**：`RT-DETRv2-R101`（ResNet-101 骨干，同样原生 HF），若 `DEIMv2-DINOv3-X` + `D-FINE-obj365` 融合完成后仍有算力，可补充作为第三异构家族。
+### 优先级 3（零训练速赢 & 低优先级备选）
+- **扁平多视角推理与后处理（先修 `eval_oof_cv5.py` L134 边界 Bug）**：先缓存 2,000 图 OOF 预测，在严格嵌套折（至少 `4/5` 折同时提升）下验证扁平 `orig+hflip` WBF（不混未训练的 `832`、避免多层截断）与后处理参数。详见 [`docs/AUDIT_REPLY_1213.md`](AUDIT_REPLY_1213.md)。
+- **纯净 `832×1472` 高分辨率 5 折（已降级）**：Stage B 拆解确认 `dense9` 净增仅 `+0.00068`（`light -0.0242`），性价比显著低于 `obj365` 与真跨架构，排在最后。
