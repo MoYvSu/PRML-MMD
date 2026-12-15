@@ -97,10 +97,13 @@ HIGH_RES_SCALE_HW = [
 
 def select_warm_map(weights_dir: Path) -> dict:
     cfg = json.loads((weights_dir / "config.json").read_text(encoding="utf-8"))
-    n_labels = len(cfg.get("id2label", {}))
-    if n_labels >= 365:
-        return OBJ365_WARM_MAP
-    return COCO_WARM_MAP
+    id2 = cfg.get("id2label", {})
+    n_labels = len(id2)
+    wmap = OBJ365_WARM_MAP if n_labels >= 365 else COCO_WARM_MAP
+    print(f"Selected warm_map for {weights_dir.name} (n_labels={n_labels}, mapped={len(wmap)}/12):", flush=True)
+    for k, vs in wmap.items():
+        print(f"  cls {k:2d} ({CLASS_NAMES[k]:11s}) <- {[(v, id2.get(str(v), '?')) for v in vs]}", flush=True)
+    return wmap
 
 VALIDATOR_STUB = type("MatchSettings", (), {"iouv": torch.linspace(0.5, 0.95, 10)})()
 
@@ -1283,8 +1286,12 @@ def train(args) -> None:
             train_ds.zoom_crop_prob = 0.0
             train_ds.min_crop_scale = 0.78
             train_ds.p_crop = 0.40
-            train_ds.rgb_drop_prob = 0.0
-            train_ds.ir_drop_prob = min(args.ir_drop_prob, 0.05)
+            # Smooth linear annealing across final close_mosaic_epochs window
+            rem = max(0, args.epochs - epoch)
+            frac = rem / float(max(1, args.close_mosaic_epochs))
+            target_ir = min(args.ir_drop_prob, 0.05)
+            train_ds.rgb_drop_prob = args.rgb_drop_prob * frac
+            train_ds.ir_drop_prob = target_ir + (args.ir_drop_prob - target_ir) * frac
         else:
             train_ds.mosaic_prob = args.mosaic_prob
             train_ds.zoom_crop_prob = args.zoom_crop_prob
@@ -1425,7 +1432,7 @@ def train(args) -> None:
         ckpt = torch.load(run_dir / "weights/best.pt", map_location="cpu", weights_only=False)
         ema.ema.load_state_dict(ckpt["model_state_dict"], strict=True)
         ablation_report = {}
-        ab_modes = ("full", "rgb_only", "ir_only") if args.arch == "rgbir_dual" else ("full", "no_ir", "no_depth", "rgb_only")
+        ab_modes = ("full", "rgb_only", "ir_only") if args.arch in ("rgbir_dual", "rgbir_dual_v2") else ("full", "no_ir", "no_depth", "rgb_only")
         for mode in ab_modes:
             ab_ds = PRMLThreeModalDataset(
                 val_items, args.img_h, args.img_w, train=False, ablation=mode, include_raw_int=include_raw_int
@@ -1698,7 +1705,7 @@ def main():
 
     p_train = sub.add_parser("train", help="Train unified three-modal D-FINE-XLarge.")
     p_train.add_argument("--name", required=True)
-    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"), default="midfusion")
+    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"), default="midfusion")
     p_train.add_argument("--rgb-drop-prob", type=float, default=0.0, help="Anti-laziness RGB modality dropout prob (mutually exclusive with IR drop).")
     p_train.add_argument("--ir-drop-prob", type=float, default=0.10, help="IR modality dropout prob.")
     p_train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
@@ -1742,7 +1749,7 @@ def main():
     p_exp = sub.add_parser("export", help="Export verified Test1000 results.zip.")
     p_exp.add_argument("--checkpoint", type=Path, required=True)
     p_exp.add_argument("--output-dir", type=Path, required=True)
-    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"))
+    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"))
     p_exp.add_argument("--local-config", type=Path, help="Optional JSON with grid/fw/fh/params for local-view fusion.")
     p_exp.add_argument("--mode-name", help="Optional submission candidate name.")
     p_exp.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)

@@ -1,0 +1,105 @@
+{
+  "candidate": "1214_3family_cv15_wbf",
+  "n_models": 15,
+  "family_weights": [
+    1.0,
+    1.0,
+    1.25
+  ],
+  "wbf_iou": 0.65,
+  "oof_selected": {
+    "mAP50-95": 0.57322,
+    "mAP50": 0.8276,
+    "mAP75": 0.631,
+    "dense9": 0.59009,
+    "rare3": 0.52259
+  },
+  "checkpoints": {
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1211_rgbir_cv5_f0/weights/swa.pt": {
+      "sha256": "c641e0734fb2278489117be4973bf9aa164ede5f67c60233b7ea2018d4c7dca6",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1211_rgbir_cv5_f1/weights/swa.pt": {
+      "sha256": "362eed8bdf96a219301822a43690d5377613bbe8a686686b977c6570510220c7",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1211_rgbir_cv5_f2/weights/swa.pt": {
+      "sha256": "b685490740418c07da216888d7f579d1c90459916f6adc9449429c2bcbb49516",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1211_rgbir_cv5_f3/weights/swa.pt": {
+      "sha256": "115115484b60fc01c6bee6e41e741814956e8446ab995b8db8ff068b0868529f",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1211_rgbir_cv5_f4/weights/swa.pt": {
+      "sha256": "ffb252b18b51e6126dcacfb2ef57f9ad663c3422fa75f23ecd78b563ff938b30",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1213_obj365_rgbir_f0/weights/swa.pt": {
+      "sha256": "30d93b6110efb6c578c9c15a898851dbfa121d7df08e26c96741fedabee26a82",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1213_obj365_rgbir_f1/weights/swa.pt": {
+      "sha256": "aae61b5c081c20104c3cfff81b424761e63d8393c8a661530589a2514bfbb86b",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1213_obj365_rgbir_f2/weights/swa.pt": {
+      "sha256": "e79e7e19eecec3b4df9895b3a7635e8aa20344ef1a4eeb930619ae9e00757f63",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1213_obj365_rgbir_f3/weights/swa.pt": {
+      "sha256": "09b2580f540924e6a2ef9d42b7c3f32f1d63fde9317a740c99d29e60d70c9467",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1213_obj365_rgbir_f4/weights/swa.pt": {
+      "sha256": "b20e3e005471fdd4d0af6a4128412eecbdad2db096ebc6e253e4ddf4da10000c",
+      "weight": 1.0
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1214_deimv2_rgbir_f0/weights/swa.pt": {
+      "sha256": "bc3df755c0be24e738e20c301374f1295abf71a25fb35044f37ca101c9b3c268",
+      "weight": 1.25
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1214_deimv2_rgbir_f1/weights/swa.pt": {
+      "sha256": "ba26b7f8fe2dcf65e3bb20bbbd4a28ee866faf2739f9355e8b79ee2ef8c02324",
+      "weight": 1.25
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1214_deimv2_rgbir_f2/weights/swa.pt": {
+      "sha256": "e971bdeea7289243d927dc308dd016feab8611f4521b7f91b539ae289f2a801a",
+      "weight": 1.25
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1214_deimv2_rgbir_f3/weights/swa.pt": {
+      "sha256": "02f887879e09c11875170ceae89e62bd7779eb28b66ef3e4f62955129b3d6203",
+      "weight": 1.25
+    },
+    "/root/autodl-tmp/PRML_MultimodalDetection/MMD_baseline/runs/1214_deimv2_rgbir_f4/weights/swa.pt": {
+      "sha256": "086759ad5a133a98e9c3556f7144f0d9afd24bade18e6a65e1de20f3b2aabcaa",
+      "weight": 1.25
+    }
+  },
+  "files": 1000,
+  "empty_files": 0,
+  "images_at_box_cap": 1000,
+  "tiles_evaluated": 82393,
+  "boxes": 100000,
+  "boxes_conf_ge_025": 6747,
+  "category_box_counts_conf_ge_025": {
+    "0": 1766,
+    "1": 23,
+    "2": 1610,
+    "3": 229,
+    "4": 491,
+    "5": 234,
+    "6": 987,
+    "7": 53,
+    "8": 1013,
+    "9": 127,
+    "10": 205,
+    "11": 9
+  },
+  "sanity_001147_tricycle": [
+    0.646
+  ],
+  "zip_bytes": 2971517,
+  "zip_sha256": "461ac85baf0a44c40b78979619b6befc4681a589e3139fda908803857457c467",
+  "seconds": 7663.23
+}

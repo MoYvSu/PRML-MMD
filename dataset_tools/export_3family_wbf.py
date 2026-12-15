@@ -1,0 +1,352 @@
+"""3-Family (D-FINE obj2coco + D-FINE obj365 + DEIMv2-DINOv3-X) 2,000-img OOF Cache,
+Strict Nested-Fold (>=4/5 Folds) Weight/IoU Calibration, and 15-Model Test1000 WBF Export.
+"""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import pickle
+from time import monotonic
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import cv2
+import numpy as np
+import torch
+
+from multimodal_config import ROOT
+from dataset_tools.stage1_oof_cache_and_export import (
+    DENSE9,
+    RARE3,
+    infer_fold_views,
+    summarize,
+    wbf_weighted,
+)
+from dataset_tools.eval_cross_arch_deimv2_f0 import infer_deimv2_views
+from train_prml_deimv2_rgbir import DEFAULT_DEIMV2_WEIGHTS, build_multimodal_deimv2
+from prml.multimodal_dfine import read_three_modal_arrays
+from train_prml_dfine_3modal import (
+    CLASS_NAMES,
+    DEFAULT_TEST_DIR,
+    _box_area,
+    _cell_index,
+    _tile_rects,
+    apply_export_postproc,
+    compute_metrics,
+    fuse_local_tiles,
+    pack_three_modal_tensor,
+    predict_batch,
+)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@torch.no_grad()
+def infer_deimv2_test_local(
+    ckpt_path: Path,
+    img_paths: list[Path],
+    local_cfg: dict,
+    img_hw: tuple[int, int] = (704, 1280),
+    batch_size: int = 6,
+    cand_k: int = 200,
+) -> tuple[list[np.ndarray], list[tuple[int, int]], int]:
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sd = ck.get("model_state_dict") or ck
+    model = build_multimodal_deimv2(DEFAULT_DEIMV2_WEIGHTS, num_labels=len(CLASS_NAMES), warm_map=None)
+    model.load_state_dict(sd, strict=True)
+    model.cuda().eval()
+
+    h_in, w_in = img_hw
+    g = int(local_cfg["grid"])
+    fw, fh = float(local_cfg["fw"]), float(local_cfg["fh"])
+    p_rules = local_cfg["params"]
+    edge_margin = 8
+    preds_all, shapes_all = [], []
+    tiles_total = 0
+    t0 = monotonic()
+
+    for start in range(0, len(img_paths), batch_size):
+        chunk = img_paths[start : start + batch_size]
+        triplets = [read_three_modal_arrays(p, include_raw_int=False) for p in chunk]
+        shapes = [t[0].shape[:2] for t in triplets]
+        tensors = [pack_three_modal_tensor(*t, h_in, w_in) for t in triplets]
+        base_preds = predict_batch(model, tensors, shapes, max_det=cand_k, conf_thr=0.001)
+
+        lmaps = [{} for _ in chunk]
+        reqs = []
+        for bi, ((h, w), base) in enumerate(zip(shapes, base_preds)):
+            if max(h, w) <= 1024:
+                continue
+            b100 = base[:100]
+            small = _box_area(b100, h, w) < p_rules["small_area"]
+            rects = _tile_rects(h, w, g, fw, fh)
+            for tile in sorted(set(_cell_index(b100[small], h, w, g).tolist())):
+                reqs.append((bi, int(tile), rects[int(tile)]))
+        tiles_total += len(reqs)
+
+        for ts in range(0, len(reqs), batch_size):
+            sub = reqs[ts : ts + batch_size]
+            ct, cs = [], []
+            for bi, _, (x0, y0, x1, y1) in sub:
+                rgb, ir, d = triplets[bi]
+                ct.append(pack_three_modal_tensor(rgb[y0:y1, x0:x1], ir[y0:y1, x0:x1], d[y0:y1, x0:x1], h_in, w_in))
+                cs.append((y1 - y0, x1 - x0))
+            tpreds = predict_batch(model, ct, cs, max_det=150, conf_thr=0.001)
+            for (bi, tile, (x0, y0, x1, y1)), boxes in zip(sub, tpreds):
+                h, w = shapes[bi]
+                if len(boxes):
+                    boxes = boxes.copy()
+                    boxes[:, :4] += [x0, y0, x0, y0]
+                    safe = (
+                        ((x0 == 0) | (boxes[:, 0] >= x0 + edge_margin))
+                        & ((y0 == 0) | (boxes[:, 1] >= y0 + edge_margin))
+                        & ((x1 == w) | (boxes[:, 2] <= x1 - edge_margin))
+                        & ((y1 == h) | (boxes[:, 3] <= y1 - edge_margin))
+                    )
+                    boxes = boxes[safe & (_cell_index(boxes, h, w, g) == tile)]
+                lmaps[bi][tile] = boxes.astype(np.float32)
+
+        for bi, (h, w) in enumerate(shapes):
+            pred = fuse_local_tiles(base_preds[bi][:cand_k], lmaps[bi], h, w, g, p_rules, max_det=cand_k) if lmaps[bi] else base_preds[bi][:cand_k]
+            preds_all.append(pred.astype(np.float32))
+            shapes_all.append((h, w))
+
+    print(f"  [Test1000 DEIMv2] {ckpt_path.parent.parent.name}/{ckpt_path.name}: 1000 imgs, tiles={tiles_total} ({monotonic()-t0:.1f}s)", flush=True)
+    del model
+    torch.cuda.empty_cache()
+    return preds_all, shapes_all, tiles_total
+
+
+def ensure_oof_cache(prefix: str, cache_path: Path, local_cfg: dict, is_deimv2: bool, batch_size: int = 6) -> dict:
+    if cache_path.is_file():
+        print(f"Loaded OOF cache: {cache_path}", flush=True)
+        with open(cache_path, "rb") as f:
+            return pickle.load(f)
+    split_dir = ROOT / "data/splits/kfold5_stratified_s20261210"
+    caches = {}
+    for k in range(5):
+        ckpt = ROOT / f"runs/{prefix}_f{k}/weights/swa.pt"
+        val_paths = [Path(ln.strip()) for ln in (split_dir / f"fold_{k}/val.txt").read_text().splitlines() if ln.strip()]
+        if is_deimv2:
+            caches[k] = infer_deimv2_views(ckpt, val_paths, local_cfg, img_hw=(704, 1280), batch_size=batch_size, cand_k=200)
+        else:
+            caches[k] = infer_fold_views(ckpt, val_paths, local_cfg, img_hw=(704, 1280), batch_size=batch_size, cand_k=200, with_gt=True)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(cache_path, "wb") as f:
+        pickle.dump(caches, f, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"Saved OOF cache -> {cache_path} ({cache_path.stat().st_size / 1e6:.1f} MB)", flush=True)
+    return caches
+
+
+def build_local_dict(caches: dict, local_cfg: dict, pre_k: int = 200) -> dict:
+    g = int(local_cfg["grid"])
+    p_rules = local_cfg["params"]
+    out = {}
+    for k, recs in caches.items():
+        lst = []
+        for r in recs:
+            h, w = r["hw"]
+            loc = fuse_local_tiles(r["orig_g"][:pre_k], r["lmap"], h, w, g, p_rules, max_det=pre_k) if r["lmap"] else r["orig_g"][:pre_k]
+            lst.append(loc.astype(np.float32))
+        out[k] = lst
+    return out
+
+
+def eval_3fam_oof(c_coco: dict, l_coco: dict, l_o365: dict, l_deim: dict, weights: tuple[float, float, float], wbf_iou: float) -> tuple[dict, dict[int, float]]:
+    w1, w2, w3 = weights
+    all_recs = []
+    per_fold = {}
+    for k in range(5):
+        f_recs = []
+        for idx, r in enumerate(c_coco[k]):
+            views, ws = [], []
+            if w1 > 0:
+                views.append(l_coco[k][idx]); ws.append(w1)
+            if w2 > 0:
+                views.append(l_o365[k][idx]); ws.append(w2)
+            if w3 > 0:
+                views.append(l_deim[k][idx]); ws.append(w3)
+            pr = views[0][:100] if len(views) == 1 else wbf_weighted(views, weights=ws, iou_thr=wbf_iou, max_det=200)
+            pr = apply_export_postproc(pr, min_side=12.0, nms_iou=0.85, max_det=100)
+            f_recs.append({"gt": r["gt"], "gt_cls": r["gt_cls"], "tiny": r["tiny"], "pred": pr, "sub": r["sub"]})
+        m = compute_metrics(f_recs)
+        per_fold[k] = round(m["mAP50-95"], 5)
+        all_recs.extend(f_recs)
+    m_all = compute_metrics(all_recs)
+    return summarize(m_all), per_fold, m_all
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, default=ROOT / "results/1214_3family_cv15_wbf")
+    ap.add_argument("--batch", type=int, default=6)
+    ap.add_argument("--skip-export", action="store_true")
+    args = ap.parse_args()
+
+    cv2.setNumThreads(1)
+    torch.set_num_threads(4)
+    local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+
+    print("=== [1] Loading/Building 2,000-img OOF Caches for All 3 Families ===", flush=True)
+    c_coco = ensure_oof_cache("1211_rgbir_cv5", ROOT / "runs/1211_rgbir_cv5_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
+    c_o365 = ensure_oof_cache("1213_obj365_rgbir", ROOT / "runs/1213_obj365_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
+    c_deim = ensure_oof_cache("1214_deimv2_rgbir", ROOT / "runs/1214_deimv2_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=True, batch_size=args.batch)
+
+    l_coco = build_local_dict(c_coco, local_cfg, pre_k=200)
+    l_o365 = build_local_dict(c_o365, local_cfg, pre_k=200)
+    l_deim = build_local_dict(c_deim, local_cfg, pre_k=200)
+
+    print("\n=== [2] 2,000-Image Unseen OOF Benchmark: 1-Fam vs 2-Fam vs 3-Fam ===", flush=True)
+    s_c, pf_c, m_c = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 0.0, 0.0), 0.60)
+    s_o, pf_o, m_o = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 1.0, 0.0), 0.60)
+    s_d, pf_d, m_d = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 0.0, 1.0), 0.60)
+    s_2, pf_2, m_2 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 1.0, 0.0), 0.60)
+
+    print(f"  [1-Fam D-FINE obj2coco] OOF={s_c} | folds={pf_c}", flush=True)
+    print(f"  [1-Fam D-FINE obj365  ] OOF={s_o} | folds={pf_o}", flush=True)
+    print(f"  [1-Fam DEIMv2-DINOv3-X] OOF={s_d} | folds={pf_d}", flush=True)
+    print(f"  [2-Fam coco + obj365  ] OOF={s_2} | folds={pf_2}", flush=True)
+
+    print("\n  Per-class 2,000-img OOF Local+PP across the 3 families:", flush=True)
+    for cname in CLASS_NAMES:
+        vc = m_c["per_class"][cname]["mAP50-95"]
+        vo = m_o["per_class"][cname]["mAP50-95"]
+        vd = m_d["per_class"][cname]["mAP50-95"]
+        print(f"    {cname:12s}: obj2coco={vc:.4f} | obj365={vo:.4f} | DEIMv2={vd:.4f}", flush=True)
+
+    grid = [
+        ((1.0, 1.0, 0.75), 0.60),
+        ((1.0, 1.0, 1.0), 0.60),
+        ((1.0, 1.0, 1.25), 0.60),
+        ((1.0, 1.0, 1.0), 0.65),
+        ((1.0, 1.0, 1.25), 0.65),
+        ((1.0, 0.9, 1.1), 0.65),
+    ]
+    best_cfg, best_s, best_m = None, None, None
+    sweep = []
+    print("\n  3-Family OOF Sweep (require >=4/5 folds beating 2-Family):", flush=True)
+    for ws, iou_t in grid:
+        s3, pf3, m3 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, ws, iou_t)
+        wins2 = sum(1 for k in range(5) if pf3[k] > pf_2[k])
+        diff2 = round(s3["mAP50-95"] - s_2["mAP50-95"], 5)
+        diff1 = round(s3["mAP50-95"] - s_c["mAP50-95"], 5)
+        sweep.append({"weights": list(ws), "wbf_iou": iou_t, "oof": s3, "folds": pf3, "wins_vs_2fam": wins2, "diff_vs_2fam": diff2, "diff_vs_coco": diff1})
+        print(f"    w={ws} iou={iou_t:.2f} | OOF={s3['mAP50-95']:.5f} (vs2fam={diff2:+.5f}, vsCoco={diff1:+.5f}, d9={s3['dense9']:.5f}, r3={s3['rare3']:.5f}, m75={s3['mAP75']:.4f}) | wins={wins2}/5", flush=True)
+        if wins2 >= 4 and (best_s is None or s3["mAP50-95"] > best_s["mAP50-95"]):
+            best_cfg = (ws, iou_t)
+            best_s = s3
+            best_m = m3
+
+    audit = {
+        "single_families": {"obj2coco": s_c, "obj365": s_o, "deimv2": s_d},
+        "two_family": {"oof": s_2, "folds": pf_2},
+        "three_family_sweep": sweep,
+        "selected": {"weights": list(best_cfg[0]), "wbf_iou": best_cfg[1], "oof": best_s} if best_cfg else None,
+    }
+    audit_path = ROOT / "runs/1214_deimv2_rgbir_oof/oof_3family_summary.json"
+    audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+    print(f"\nSaved 3-family OOF summary -> {audit_path}", flush=True)
+
+    if args.skip_export or best_cfg is None:
+        return
+
+    ws_sel, iou_sel = best_cfg
+    print(f"\n=== [3] Exporting 15-Model 3-Family WBF (weights={ws_sel}, iou={iou_sel}) -> {args.out_dir} ===", flush=True)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    all_images = sorted(p for p in DEFAULT_TEST_DIR.iterdir() if p.suffix.lower() in (".jpg", ".png"))
+    expected = {f"{p.stem}.txt" for p in all_images}
+    assert len(expected) == 1000
+
+    from dataset_tools.export_cv5_wbf import infer_one_checkpoint
+
+    t0 = monotonic()
+    per_model_preds, model_weights = [], []
+    shapes_all = []
+    ckpt_hashes = {}
+    total_tiles = 0
+
+    for fam_idx, (prefix, is_dv) in enumerate([("1211_rgbir_cv5", False), ("1213_obj365_rgbir", False), ("1214_deimv2_rgbir", True)]):
+        w_f = float(ws_sel[fam_idx])
+        for k in range(5):
+            cp = ROOT / f"runs/{prefix}_f{k}/weights/swa.pt"
+            ckpt_hashes[str(cp)] = {"sha256": sha256_file(cp), "weight": w_f}
+            if is_dv:
+                preds, shapes, tiles = infer_deimv2_test_local(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, cand_k=200)
+            else:
+                preds, shapes, tiles = infer_one_checkpoint(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, conf_thr=0.001, max_det=200)
+            per_model_preds.append(preds)
+            model_weights.append(w_f)
+            shapes_all = shapes
+            total_tiles += tiles
+
+    staged = args.out_dir / "results.zip.tmp"
+    dest = args.out_dir / "results.zip"
+    written = set()
+    class_counts, high_conf_counts = Counter(), Counter()
+    empties = at_cap = 0
+    tri_001147 = []
+
+    with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
+        for idx, p in enumerate(all_images):
+            name = f"{p.stem}.txt"
+            h, w = shapes_all[idx]
+            fused = wbf_weighted([m[idx] for m in per_model_preds], weights=model_weights, iou_thr=iou_sel, max_det=200)
+            fused = apply_export_postproc(fused, min_side=12.0, nms_iou=0.85, max_det=100)
+            if p.stem == "001147":
+                tri_001147 = [round(float(r[4]), 3) for r in fused if int(r[5]) == 11 and float(r[4]) >= 0.20]
+            if len(fused):
+                corners = np.clip(fused[:, :4] / np.array([w, h, w, h], dtype=np.float32), 0.0, 1.0)
+                xy = (corners[:, :2] + corners[:, 2:]) / 2.0
+                wh = corners[:, 2:] - corners[:, :2]
+                scores = np.clip(fused[:, 4], 0.0, 1.0)
+                keep = (wh > 0.0).all(axis=1)
+                values = np.column_stack((fused[:, 5], xy, wh, scores))[keep]
+            else:
+                values = np.zeros((0, 6), dtype=np.float32)
+            assert 0 <= len(values) <= 100 and np.isfinite(values).all()
+            records = [f"{int(row[0])} " + " ".join(f"{val:.9g}" for val in row[1:]) for row in values]
+            archive.writestr(name, "\n".join(records) + ("\n" if records else ""))
+            written.add(name)
+            class_counts.update(int(row[0]) for row in values)
+            high_conf_counts.update(int(row[0]) for row in values if row[5] >= 0.25)
+            empties += int(len(values) == 0)
+            at_cap += int(len(values) == 100)
+
+    assert written == expected
+    with ZipFile(staged) as archive:
+        assert set(archive.namelist()) == expected and len(archive.namelist()) == 1000 and archive.testzip() is None
+    staged.replace(dest)
+
+    summary = {
+        "candidate": args.out_dir.name,
+        "n_models": len(per_model_preds),
+        "family_weights": list(ws_sel),
+        "wbf_iou": iou_sel,
+        "oof_selected": best_s,
+        "checkpoints": ckpt_hashes,
+        "files": len(written),
+        "empty_files": empties,
+        "images_at_box_cap": at_cap,
+        "tiles_evaluated": total_tiles,
+        "boxes": int(sum(class_counts.values())),
+        "boxes_conf_ge_025": int(sum(high_conf_counts.values())),
+        "category_box_counts_conf_ge_025": {str(i): int(high_conf_counts[i]) for i in range(len(CLASS_NAMES))},
+        "sanity_001147_tricycle": tri_001147,
+        "zip_bytes": dest.stat().st_size,
+        "zip_sha256": sha256_file(dest),
+        "seconds": round(monotonic() - t0, 2),
+    }
+    (args.out_dir / "export.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2), flush=True)
+    print("=== [15-MODEL 3-FAMILY WBF EXPORT DONE] ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()

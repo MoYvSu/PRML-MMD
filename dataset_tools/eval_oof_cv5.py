@@ -130,13 +130,17 @@ def eval_fold(
                     cs.append((y1 - y0, x1 - x0))
                 tpreds = predict_batch(model, ct, cs, max_det=100, conf_thr=0.001)
                 for (bi, tile, (x0, y0, x1, y1)), boxes in zip(sub, tpreds):
+                    h, w = shapes[bi]
                     if len(boxes):
-                        keep = (boxes[:, 0] > 8) & (boxes[:, 1] > 8) & (boxes[:, 2] < (x1 - x0) - 8) & (boxes[:, 3] < (y1 - y0) - 8)
-                        boxes = boxes[keep]
-                        if len(boxes):
-                            boxes = boxes.copy()
-                            boxes[:, [0, 2]] += x0
-                            boxes[:, [1, 3]] += y0
+                        boxes = boxes.copy()
+                        boxes[:, :4] += [x0, y0, x0, y0]
+                        safe = (
+                            ((x0 == 0) | (boxes[:, 0] >= x0 + 8))
+                            & ((y0 == 0) | (boxes[:, 1] >= y0 + 8))
+                            & ((x1 == w) | (boxes[:, 2] <= x1 - 8))
+                            & ((y1 == h) | (boxes[:, 3] <= y1 - 8))
+                        )
+                        boxes = boxes[safe & (_cell_index(boxes, h, w, g) == tile)]
                     lmaps[bi][tile] = boxes
 
         for p, (h, w), base, lmap in zip(chunk, shapes, base_preds, lmaps):

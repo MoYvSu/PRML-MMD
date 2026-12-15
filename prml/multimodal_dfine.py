@@ -653,11 +653,12 @@ class SpatialRGBIRFusion(nn.Module):
 class DualRGBIRBackbone(nn.Module):
     """True dual-backbone RGB+IR HGNetv2-X fused at S2/S3/S4 with zero Depth dead weight."""
 
-    def __init__(self, rgb_encoder: nn.Module, grad_ckpt: bool = False):
+    def __init__(self, rgb_encoder: nn.Module, grad_ckpt: bool = False, safe_ir_mask: bool = False):
         super().__init__()
         self.rgb_encoder = rgb_encoder
         self.ir_encoder = copy.deepcopy(rgb_encoder)
         self.grad_ckpt = grad_ckpt
+        self.safe_ir_mask = safe_ir_mask
         hg = rgb_encoder.model
         with torch.no_grad():
             probe = torch.zeros(1, 3, 64, 64)
@@ -684,8 +685,18 @@ class DualRGBIRBackbone(nn.Module):
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         rgb, ir = pixel_values[:, 0:3], pixel_values[:, 3:6]
-        rgb_valid = (rgb.amax(dim=1, keepdim=True) > 0.005).to(rgb.dtype)
-        ir_valid = (ir.amax(dim=1, keepdim=True) > 0.015).to(rgb.dtype)
+        if self.safe_ir_mask:
+            # Whole-image modality-drop check + geometric left/right pure-black border mask (preserves cold thermal sky)
+            rgb_present = rgb.amax(dim=(1, 2, 3), keepdim=True) > 1e-6
+            rgb_valid = rgb_present.expand(-1, -1, rgb.shape[-2], rgb.shape[-1]).to(rgb.dtype)
+            ir_present = ir.amax(dim=(1, 2, 3), keepdim=True) > 1e-6
+            col_nz = (ir.amax(dim=(1, 2), keepdim=True) > 0.015).to(torch.int32)
+            has_left = col_nz.cumsum(dim=-1) > 0
+            has_right = col_nz.flip(-1).cumsum(dim=-1).flip(-1) > 0
+            ir_valid = (ir_present & has_left & has_right).expand(-1, -1, ir.shape[-2], -1).to(rgb.dtype)
+        else:
+            rgb_valid = (rgb.amax(dim=1, keepdim=True) > 0.005).to(rgb.dtype)
+            ir_valid = (ir.amax(dim=1, keepdim=True) > 0.015).to(rgb.dtype)
         rgb_feats = self._forward_hg(self.rgb_encoder, rgb)
         ir_feats = self._forward_hg(self.ir_encoder, ir)
         out = []
@@ -707,7 +718,7 @@ def build_multimodal_dfine(
     grad_ckpt: bool = False,
 ):
     """Load pretrained D-FINE-XLarge and wrap its backbone for multi-modal input."""
-    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual"):
+    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"):
         raise ValueError(f"Unknown arch: {arch}")
     model = DFineForObjectDetection.from_pretrained(
         str(weights_dir),
@@ -758,8 +769,10 @@ def build_multimodal_dfine(
             flush=True,
         )
 
-    if arch == "rgbir_dual":
-        model.model.backbone = DualRGBIRBackbone(model.model.backbone, grad_ckpt=grad_ckpt)
+    if arch in ("rgbir_dual", "rgbir_dual_v2"):
+        model.model.backbone = DualRGBIRBackbone(
+            model.model.backbone, grad_ckpt=grad_ckpt, safe_ir_mask=(arch == "rgbir_dual_v2")
+        )
     elif arch in ("midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
         rec_v = 2 if arch == "midfusion_rec_v2" else (1 if arch == "midfusion_rec" else 0)
         model.model.backbone = PretrainedIRMidFusionBackbone(
