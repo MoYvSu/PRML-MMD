@@ -100,7 +100,25 @@ def infer_rtdetr_views(ckpt_path: Path, img_paths: list[Path], local_cfg: dict, 
     return out_recs
 
 
+def _resolve_ckpt(preferred: Path, label: str) -> Path | None:
+    if preferred.is_file():
+        return preferred
+    if preferred.name == "swa.pt":
+        alt = preferred.with_name("best.pt")
+        if alt.is_file():
+            print(f"[WARN] {label}: {preferred.name} not found, falling back to {alt.name} (note val selection bias).", flush=True)
+            return alt
+    print(f"[SKIP] {label}: checkpoint not found at {preferred}", flush=True)
+    return None
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rtdetr-ckpt", type=Path, default=ROOT / "runs/1215_rtdetr101_rgbir_f0/weights/swa.pt")
+    ap.add_argument("--pseudo-ckpt", type=Path, default=ROOT / "runs/1215_deimv2_pseudo_f0/weights/swa.pt")
+    ap.add_argument("--batch", type=int, default=6)
+    args = ap.parse_args()
+
     local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
     val_paths = [Path(ln.strip()) for ln in (ROOT / "data/splits/kfold5_stratified_s20261210/fold_0/val.txt").read_text().splitlines() if ln.strip()]
     g = int(local_cfg["grid"])
@@ -128,25 +146,25 @@ def main() -> None:
 
     res = {"baseline_3family_f0": s_3fam}
 
-    rt_ckpt = ROOT / "runs/1215_rtdetr101_rgbir_f0/weights/swa.pt"
-    if rt_ckpt.is_file():
-        r_rt = infer_rtdetr_views(rt_ckpt, val_paths, local_cfg, batch_size=6)
+    rt_ckpt = _resolve_ckpt(args.rtdetr_ckpt, "RT-DETR-R101vd")
+    if rt_ckpt is not None:
+        r_rt = infer_rtdetr_views(rt_ckpt, val_paths, local_cfg, batch_size=args.batch)
         lr = make_loc(r_rt)
         _, s_rt = ev([p[:100] for p in lr])
-        res["rtdetr101_f0"] = s_rt
+        res["rtdetr101_f0"] = {"ckpt": str(rt_ckpt), **s_rt}
         print(f"  [RT-DETR-R101vd f0 alone ] {s_rt}", flush=True)
-        for wrt in (0.6, 0.85, 1.0):
+        for wrt in (0.2, 0.4, 0.6, 0.85):
             _, s4 = ev([wbf_weighted([a, b, c, d], [1.0, 1.0, 1.25, wrt], iou_thr=0.65, max_det=200) for a, b, c, d in zip(lc, lo, ld, lr)])
             g4 = round(s4["mAP50-95"] - s_3fam["mAP50-95"], 5)
             res[f"4fam_plus_rtdetr_{wrt}"] = {**s4, "gain_vs_3fam": g4}
             print(f"  [4-Fam + RT-DETR({wrt:.2f}) ] {s4} | gain_vs_3fam={g4:+.5f}", flush=True)
 
-    ps_ckpt = ROOT / "runs/1215_deimv2_pseudo_f0/weights/swa.pt"
-    if ps_ckpt.is_file():
-        r_ps = infer_deimv2_views(ps_ckpt, val_paths, local_cfg, batch_size=6, cand_k=200)
+    ps_ckpt = _resolve_ckpt(args.pseudo_ckpt, "DEIMv2-Pseudo")
+    if ps_ckpt is not None:
+        r_ps = infer_deimv2_views(ps_ckpt, val_paths, local_cfg, batch_size=args.batch, cand_k=200)
         lp = make_loc(r_ps)
         _, s_ps = ev([p[:100] for p in lp])
-        res["deimv2_pseudo_f0"] = s_ps
+        res["deimv2_pseudo_f0"] = {"ckpt": str(ps_ckpt), **s_ps}
         print(f"  [DEIMv2-Pseudo f0 alone  ] {s_ps}", flush=True)
         _, s_rep = ev([wbf_weighted([a, b, p], [1.0, 1.0, 1.25], iou_thr=0.65, max_det=200) for a, b, p in zip(lc, lo, lp)])
         _, s_add = ev([wbf_weighted([a, b, c, p], [1.0, 1.0, 1.0, 1.0], iou_thr=0.65, max_det=200) for a, b, c, p in zip(lc, lo, ld, lp)])

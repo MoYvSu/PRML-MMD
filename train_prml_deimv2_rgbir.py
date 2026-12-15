@@ -205,6 +205,10 @@ def train(args) -> None:
         "purpose": "Dual RGB+IR DEIMv2-DINOv3-X (true ViT + STA cross-architecture)",
         "arch": "deimv2_rgbir_dual",
         "pretrained_weights": str(args.weights.resolve()),
+        "train_list": str(args.train_list),
+        "val_list": str(args.val_list) if args.val_list is not None else None,
+        "extra_list": str(args.extra_list) if args.extra_list is not None else None,
+        "extra_label_dir": str(args.extra_label_dir) if args.extra_label_dir is not None else None,
         "full_data": args.full_data,
         "jpg_weight": args.jpg_weight,
         "rare_rfs": args.rare_rfs,
@@ -380,22 +384,34 @@ def train(args) -> None:
                 flush=True,
             )
 
+    torch.save(
+        {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "model_state_dict": ema.ema.state_dict()},
+        run_dir / "weights/last.pt",
+    )
+
     if swa_states:
         swa_sd = average_state_dicts(swa_states)
         swa_path = run_dir / "weights/swa.pt"
-        ema.ema.load_state_dict(swa_sd, strict=True)
-        ev_swa = evaluate(ema.ema, val_loader, max_det=args.max_det)
-        sa = ev_swa["all"]
-        torch.save(
-            {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": sa["mAP50-95"], "model_state_dict": swa_sd},
-            swa_path,
-        )
-        (run_dir / "swa_eval.json").write_text(json.dumps(ev_swa, indent=2) + "\n", encoding="utf-8")
-        print(
-            f"SWA ({len(swa_states)} eps) | mAP50-95={sa['mAP50-95']:.5f} (50={sa['mAP50']:.4f}, 75={sa['mAP75']:.4f}) | "
-            f"PNG={ev_swa['png_1080p']['mAP50-95']:.5f} JPG={ev_swa['jpg_360p']['mAP50-95']:.5f}",
-            flush=True,
-        )
+        if not args.full_data:
+            ema.ema.load_state_dict(swa_sd, strict=True)
+            ev_swa = evaluate(ema.ema, val_loader, max_det=args.max_det)
+            sa = ev_swa["all"]
+            torch.save(
+                {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": sa["mAP50-95"], "model_state_dict": swa_sd},
+                swa_path,
+            )
+            (run_dir / "swa_eval.json").write_text(json.dumps(ev_swa, indent=2) + "\n", encoding="utf-8")
+            print(
+                f"SWA ({len(swa_states)} eps) | mAP50-95={sa['mAP50-95']:.5f} (50={sa['mAP50']:.4f}, 75={sa['mAP75']:.4f}) | "
+                f"PNG={ev_swa['png_1080p']['mAP50-95']:.5f} JPG={ev_swa['jpg_360p']['mAP50-95']:.5f}",
+                flush=True,
+            )
+        else:
+            torch.save(
+                {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": None, "model_state_dict": swa_sd},
+                swa_path,
+            )
+            print(f"SWA ({len(swa_states)} eps, full_data=True) saved -> {swa_path}", flush=True)
 
     if not args.full_data:
         print(f"\n=== DONE! Best mAP50-95 = {best_map:.5f} ===", flush=True)

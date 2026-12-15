@@ -149,12 +149,15 @@ def infer_one_checkpoint(
             for bi, ((h, w), base) in enumerate(zip(shapes, base_preds)):
                 if max(h, w) <= 1024:
                     continue
-                small = _box_area(base, h, w) < p_rules["small_area"]
+                # Match OOF cache & DEIMv2 export: only top-100 global boxes trigger local crops
+                b100 = base[:100]
+                small = _box_area(b100, h, w) < p_rules["small_area"]
                 rects = _tile_rects(h, w, g, fw, fh)
-                for tile in sorted(set(_cell_index(base[small], h, w, g).tolist())):
+                for tile in sorted(set(_cell_index(b100[small], h, w, g).tolist())):
                     tile_reqs.append((bi, int(tile), rects[int(tile)]))
             tiles_total += len(tile_reqs)
 
+            tile_max_det = min(max_det, 150)
             for ts in range(0, len(tile_reqs), batch_size):
                 sub = tile_reqs[ts : ts + batch_size]
                 crops_t, crops_sh = [], []
@@ -162,7 +165,7 @@ def infer_one_checkpoint(
                     rgb, ir, d = triplets[bi]
                     crops_t.append(pack_three_modal_tensor(rgb[y0:y1, x0:x1], ir[y0:y1, x0:x1], d[y0:y1, x0:x1], img_h, img_w))
                     crops_sh.append((y1 - y0, x1 - x0))
-                tpreds = predict_batch(model, crops_t, crops_sh, max_det=max_det, conf_thr=conf_thr)
+                tpreds = predict_batch(model, crops_t, crops_sh, max_det=tile_max_det, conf_thr=conf_thr)
                 for (bi, tile, (x0, y0, x1, y1)), boxes in zip(sub, tpreds):
                     h, w = shapes[bi]
                     if len(boxes):

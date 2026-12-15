@@ -209,9 +209,13 @@ calibration_*.npy
 args.yaml
 results.csv
 
-# Local dataset caches
+# Local dataset caches & competition artifacts (see AGENTS.md)
 *.cache
 /ultralytics/cfg/datasets/splits/
+runs/
+results/
+weights/
+archives/
 
 # Windows metadata
 Thumbs.db
