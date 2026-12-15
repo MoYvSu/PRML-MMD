@@ -1208,7 +1208,7 @@ def train(args) -> None:
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in ("aux_encoder", "fusions", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3.")):
+        if any(k in name for k in ("aux_encoder", "fusions", "exchanges", "depth_stem", "depth_s3", ".fusion.", ".fusion_s3.")):
             scratch_aux_params.append(p)
         elif any(k in name for k in ("ir_encoder", "ir_embedder", "ir_stage1", "ir_stage2", "ir_stage3")):
             ir_pretrained_params.append(p)
@@ -1432,7 +1432,7 @@ def train(args) -> None:
         ckpt = torch.load(run_dir / "weights/best.pt", map_location="cpu", weights_only=False)
         ema.ema.load_state_dict(ckpt["model_state_dict"], strict=True)
         ablation_report = {}
-        ab_modes = ("full", "rgb_only", "ir_only") if args.arch in ("rgbir_dual", "rgbir_dual_v2") else ("full", "no_ir", "no_depth", "rgb_only")
+        ab_modes = ("full", "rgb_only", "ir_only") if args.arch in ("rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3") else ("full", "no_ir", "no_depth", "rgb_only")
         for mode in ab_modes:
             ab_ds = PRMLThreeModalDataset(
                 val_items, args.img_h, args.img_w, train=False, ablation=mode, include_raw_int=include_raw_int
@@ -1705,7 +1705,7 @@ def main():
 
     p_train = sub.add_parser("train", help="Train unified three-modal D-FINE-XLarge.")
     p_train.add_argument("--name", required=True)
-    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"), default="midfusion")
+    p_train.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3"), default="midfusion")
     p_train.add_argument("--rgb-drop-prob", type=float, default=0.0, help="Anti-laziness RGB modality dropout prob (mutually exclusive with IR drop).")
     p_train.add_argument("--ir-drop-prob", type=float, default=0.10, help="IR modality dropout prob.")
     p_train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
@@ -1749,7 +1749,7 @@ def main():
     p_exp = sub.add_parser("export", help="Export verified Test1000 results.zip.")
     p_exp.add_argument("--checkpoint", type=Path, required=True)
     p_exp.add_argument("--output-dir", type=Path, required=True)
-    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"))
+    p_exp.add_argument("--arch", choices=("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3"))
     p_exp.add_argument("--local-config", type=Path, help="Optional JSON with grid/fw/fh/params for local-view fusion.")
     p_exp.add_argument("--mode-name", help="Optional submission candidate name.")
     p_exp.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)

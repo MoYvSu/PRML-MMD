@@ -650,15 +650,155 @@ class SpatialRGBIRFusion(nn.Module):
         return weights[:, 0:1] * fr + weights[:, 1:2] * fi
 
 
-class DualRGBIRBackbone(nn.Module):
-    """True dual-backbone RGB+IR HGNetv2-X fused at S2/S3/S4 with zero Depth dead weight."""
+class BiDirCrossExchangeBlock(nn.Module):
+    """Lightweight bi-directional RGB<->IR cross-modal exchange inside backbone stages.
 
-    def __init__(self, rgb_encoder: nn.Module, grad_ckpt: bool = False, safe_ir_mask: bool = False):
+    - Local 3x3 depthwise conv provides spatial-misalignment tolerance (lens parallax).
+    - Spatial-channel gated residual injects thermal hotspots into RGB and RGB edges into IR.
+    - Strictly masked by (m_rgb & m_ir) so modality dropout and black IR borders stay uncorrupted.
+    - LayerScale-initialized (gamma=1e-3) for non-zero Step-1 gradients with near-identity Epoch-0 start.
+    """
+
+    def __init__(self, channels: int, reduction: int = 8, min_mid: int = 64, init_scale: float = 1e-3):
+        super().__init__()
+        mid = max(min_mid, channels // reduction)
+        gn_g = 8 if mid % 8 == 0 else 4
+        self.i2r_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.Conv2d(channels, mid, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_g, mid),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=False),
+        )
+        self.r2i_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.Conv2d(channels, mid, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_g, mid),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=False),
+        )
+        # Spatial gate from pooled RGB+IR descriptors -> 2 spatial gates (i2r, r2i)
+        self.spatial_gate = nn.Sequential(
+            nn.Conv2d(4, 16, kernel_size=3, padding=1, bias=False),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(16, 2, kernel_size=3, padding=1, bias=True),
+        )
+        self.gamma_i2r = nn.Parameter(torch.full((1, channels, 1, 1), init_scale))
+        self.gamma_r2i = nn.Parameter(torch.full((1, channels, 1, 1), init_scale))
+        self.last_exchange_mag = 0.0
+
+    def forward(
+        self,
+        f_rgb: torch.Tensor,
+        f_ir: torch.Tensor,
+        rgb_valid: torch.Tensor,
+        ir_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hw = f_rgb.shape[-2:]
+        m_rgb = nn.functional.interpolate(rgb_valid.float(), size=hw, mode="area") > 0.05
+        m_ir = nn.functional.interpolate(ir_valid.float(), size=hw, mode="area") > 0.05
+        both = (m_rgb & m_ir).to(f_rgb.dtype)
+
+        desc = torch.cat(
+            [
+                f_rgb.mean(dim=1, keepdim=True),
+                f_rgb.amax(dim=1, keepdim=True),
+                f_ir.mean(dim=1, keepdim=True),
+                f_ir.amax(dim=1, keepdim=True),
+            ],
+            dim=1,
+        )
+        gates = torch.sigmoid(self.spatial_gate(desc))
+        g_i2r, g_r2i = gates[:, 0:1], gates[:, 1:2]
+
+        d_i2r = self.i2r_proj(f_ir) * g_i2r
+        d_r2i = self.r2i_proj(f_rgb) * g_r2i
+
+        out_rgb = f_rgb + both * self.gamma_i2r.to(f_rgb.dtype) * d_i2r
+        out_ir = f_ir + both * self.gamma_r2i.to(f_ir.dtype) * d_r2i
+        with torch.no_grad():
+            if both.any():
+                self.last_exchange_mag = float(
+                    (self.gamma_i2r.abs().mean() + self.gamma_r2i.abs().mean()).item() * 0.5
+                )
+        return out_rgb, out_ir
+
+
+class AlignedSpatialChannelFusion(nn.Module):
+    """Upgraded S2/S3/S4 fusion combining:
+    1. Non-zero spatial convex base (0.85*RGB + 0.15*IR, exact 100% fallback on missing modality/borders),
+    2. Locally-aligned (DWConv3x3) + channel-selective residual refinement when both modalities are valid.
+    """
+
+    def __init__(self, channels: int, gate_dim: int = 64, init_rgb_bias: float = 1.73, init_scale: float = 1e-3):
+        super().__init__()
+        self.base_fusion = SpatialRGBIRFusion(channels, gate_dim=gate_dim, init_rgb_bias=init_rgb_bias)
+        mid = max(64, channels // 8)
+        gn_g = 8 if mid % 8 == 0 else 4
+        # Local parallax alignment on IR + channel-selective cross-modal difference refinement
+        self.ir_align = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.Conv2d(channels, mid, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_g, mid),
+            nn.SiLU(inplace=True),
+        )
+        self.rgb_ctx = nn.Sequential(
+            nn.Conv2d(channels, mid, kernel_size=1, bias=False),
+            nn.GroupNorm(gn_g, mid),
+            nn.SiLU(inplace=True),
+        )
+        self.ch_refine = nn.Sequential(
+            nn.Conv2d(mid * 2, mid, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(gn_g, mid),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=False),
+        )
+        self.se_fc = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels * 2, mid, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.gamma_fuse = nn.Parameter(torch.full((1, channels, 1, 1), init_scale))
+        self.last_ir_weight = 0.15
+
+    def forward(self, f_rgb: torch.Tensor, f_ir: torch.Tensor, rgb_valid: torch.Tensor, ir_valid: torch.Tensor) -> torch.Tensor:
+        base = self.base_fusion(f_rgb, f_ir, rgb_valid, ir_valid)
+        self.last_ir_weight = self.base_fusion.last_ir_weight
+        hw = f_rgb.shape[-2:]
+        m_rgb = nn.functional.interpolate(rgb_valid.float(), size=hw, mode="area") > 0.05
+        m_ir = nn.functional.interpolate(ir_valid.float(), size=hw, mode="area") > 0.05
+        both = (m_rgb & m_ir).to(f_rgb.dtype)
+
+        fr = f_rgb * both
+        fi = f_ir * both
+        delta = self.ch_refine(torch.cat([self.rgb_ctx(fr), self.ir_align(fi)], dim=1))
+        ch_gate = self.se_fc(torch.cat([fr, fi], dim=1))
+        return base + both * self.gamma_fuse.to(f_rgb.dtype) * (ch_gate * delta)
+
+
+class DualRGBIRBackbone(nn.Module):
+    """True dual-backbone RGB+IR HGNetv2-X fused at S2/S3/S4 with zero Depth dead weight.
+
+    When cross_interact=True (arch="rgbir_cross_v3"):
+    - Inserts BiDirCrossExchangeBlock after S1, S2, and S3 inside the dual HGNetv2-X backbones.
+    - Uses AlignedSpatialChannelFusion at S2/S3/S4 for local parallax alignment + channel-wise fusion.
+    """
+
+    def __init__(
+        self,
+        rgb_encoder: nn.Module,
+        grad_ckpt: bool = False,
+        safe_ir_mask: bool = False,
+        cross_interact: bool = False,
+    ):
         super().__init__()
         self.rgb_encoder = rgb_encoder
         self.ir_encoder = copy.deepcopy(rgb_encoder)
         self.grad_ckpt = grad_ckpt
         self.safe_ir_mask = safe_ir_mask
+        self.cross_interact = cross_interact
         hg = rgb_encoder.model
         with torch.no_grad():
             probe = torch.zeros(1, 3, 64, 64)
@@ -666,8 +806,14 @@ class DualRGBIRBackbone(nn.Module):
             s2 = hg.encoder.stages[1](s1)
             s3 = hg.encoder.stages[2](s2)
             s4 = hg.encoder.stages[3](s3)
+            stage_chans = (s1.shape[1], s2.shape[1], s3.shape[1], s4.shape[1])
             chans = (s2.shape[1], s3.shape[1], s4.shape[1])
-        self.fusions = nn.ModuleList([SpatialRGBIRFusion(c, gate_dim=64, init_rgb_bias=1.73) for c in chans])
+        if cross_interact:
+            self.exchanges = nn.ModuleList([BiDirCrossExchangeBlock(c) for c in stage_chans[:3]])
+            self.fusions = nn.ModuleList([AlignedSpatialChannelFusion(c, gate_dim=64, init_rgb_bias=1.73) for c in chans])
+        else:
+            self.exchanges = None
+            self.fusions = nn.ModuleList([SpatialRGBIRFusion(c, gate_dim=64, init_rgb_bias=1.73) for c in chans])
 
     def _run_mod(self, mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
         if self.grad_ckpt and self.training and x.requires_grad:
@@ -683,6 +829,28 @@ class DualRGBIRBackbone(nn.Module):
         s4 = self._run_mod(hg.encoder.stages[3], s3)
         return (s2, s3, s4)
 
+    def _forward_hg_cross(self, rgb: torch.Tensor, ir: torch.Tensor, rgb_valid: torch.Tensor, ir_valid: torch.Tensor):
+        hg_r = self.rgb_encoder.model
+        hg_i = self.ir_encoder.model
+        r0 = hg_r.embedder(rgb)
+        i0 = hg_i.embedder(ir)
+
+        r1 = self._run_mod(hg_r.encoder.stages[0], r0)
+        i1 = self._run_mod(hg_i.encoder.stages[0], i0)
+        r1, i1 = self.exchanges[0](r1, i1, rgb_valid, ir_valid)
+
+        r2 = self._run_mod(hg_r.encoder.stages[1], r1)
+        i2 = self._run_mod(hg_i.encoder.stages[1], i1)
+        r2, i2 = self.exchanges[1](r2, i2, rgb_valid, ir_valid)
+
+        r3 = self._run_mod(hg_r.encoder.stages[2], r2)
+        i3 = self._run_mod(hg_i.encoder.stages[2], i2)
+        r3, i3 = self.exchanges[2](r3, i3, rgb_valid, ir_valid)
+
+        r4 = self._run_mod(hg_r.encoder.stages[3], r3)
+        i4 = self._run_mod(hg_i.encoder.stages[3], i3)
+        return (r2, r3, r4), (i2, i3, i4)
+
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         rgb, ir = pixel_values[:, 0:3], pixel_values[:, 3:6]
         if self.safe_ir_mask:
@@ -697,8 +865,11 @@ class DualRGBIRBackbone(nn.Module):
         else:
             rgb_valid = (rgb.amax(dim=1, keepdim=True) > 0.005).to(rgb.dtype)
             ir_valid = (ir.amax(dim=1, keepdim=True) > 0.015).to(rgb.dtype)
-        rgb_feats = self._forward_hg(self.rgb_encoder, rgb)
-        ir_feats = self._forward_hg(self.ir_encoder, ir)
+        if self.cross_interact:
+            rgb_feats, ir_feats = self._forward_hg_cross(rgb, ir, rgb_valid, ir_valid)
+        else:
+            rgb_feats = self._forward_hg(self.rgb_encoder, rgb)
+            ir_feats = self._forward_hg(self.ir_encoder, ir)
         out = []
         for f_rgb, f_ir, fuse in zip(rgb_feats, ir_feats, self.fusions):
             fused = fuse(f_rgb, f_ir, rgb_valid, ir_valid)
@@ -718,7 +889,7 @@ def build_multimodal_dfine(
     grad_ckpt: bool = False,
 ):
     """Load pretrained D-FINE-XLarge and wrap its backbone for multi-modal input."""
-    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2"):
+    if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3"):
         raise ValueError(f"Unknown arch: {arch}")
     model = DFineForObjectDetection.from_pretrained(
         str(weights_dir),
@@ -769,9 +940,12 @@ def build_multimodal_dfine(
             flush=True,
         )
 
-    if arch in ("rgbir_dual", "rgbir_dual_v2"):
+    if arch in ("rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3"):
         model.model.backbone = DualRGBIRBackbone(
-            model.model.backbone, grad_ckpt=grad_ckpt, safe_ir_mask=(arch == "rgbir_dual_v2")
+            model.model.backbone,
+            grad_ckpt=grad_ckpt,
+            safe_ir_mask=(arch in ("rgbir_dual_v2", "rgbir_cross_v3")),
+            cross_interact=(arch == "rgbir_cross_v3"),
         )
     elif arch in ("midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2"):
         rec_v = 2 if arch == "midfusion_rec_v2" else (1 if arch == "midfusion_rec" else 0)
