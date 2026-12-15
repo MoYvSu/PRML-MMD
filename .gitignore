@@ -216,6 +216,27 @@ runs/
 results/
 weights/
 archives/
+.venv/
+venv/
+scratch/
+tmp/
+
+# Binary weights, archives, and cached predictions
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+*.pkl
+*.pickle
+*.npz
 
 # Windows metadata
 Thumbs.db
