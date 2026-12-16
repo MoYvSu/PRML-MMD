@@ -283,17 +283,43 @@ def main() -> None:
 
     for fam_idx, (prefix, is_dv) in enumerate([("1211_rgbir_cv5", False), (args.family2_prefix, False), ("1214_deimv2_rgbir", True)]):
         w_f = float(ws_sel[fam_idx])
-        for k in range(5):
-            cp = ROOT / f"runs/{prefix}_f{k}/weights/swa.pt"
-            ckpt_hashes[str(cp)] = {"sha256": sha256_file(cp), "weight": w_f}
-            if is_dv:
-                preds, shapes, tiles = infer_deimv2_test_local(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, cand_k=200)
-            else:
-                preds, shapes, tiles = infer_one_checkpoint(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, conf_thr=0.001, max_det=200)
+        fam_ckpts = [ROOT / f"runs/{prefix}_f{k}/weights/swa.pt" for k in range(5)]
+        fam_hashes = {str(cp): sha256_file(cp) for cp in fam_ckpts}
+        cache_p = ROOT / f"runs/{prefix}_oof/test1000_preds_swa_k200.pkl"
+        fam_preds = None
+        if cache_p.is_file():
+            try:
+                with open(cache_p, "rb") as f:
+                    cached = pickle.load(f)
+                if cached.get("ckpt_hashes") == fam_hashes and len(cached.get("preds", [])) == 5:
+                    fam_preds = cached["preds"]
+                    shapes_all = cached["shapes"]
+                    total_tiles += int(cached.get("tiles", 0))
+                    print(f"  [Test1000 CACHE HIT] {prefix} <- {cache_p}", flush=True)
+            except Exception as exc:
+                print(f"  [Test1000 CACHE MISS] {prefix}: {exc}", flush=True)
+
+        if fam_preds is None:
+            fam_preds = []
+            fam_tiles = 0
+            for cp in fam_ckpts:
+                if is_dv:
+                    preds, shapes, tiles = infer_deimv2_test_local(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, cand_k=200)
+                else:
+                    preds, shapes, tiles = infer_one_checkpoint(cp, all_images, local_cfg, img_hw=(704, 1280), batch_size=args.batch, conf_thr=0.001, max_det=200)
+                fam_preds.append(preds)
+                shapes_all = shapes
+                fam_tiles += tiles
+            total_tiles += fam_tiles
+            cache_p.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_p, "wb") as f:
+                pickle.dump({"ckpt_hashes": fam_hashes, "preds": fam_preds, "shapes": shapes_all, "tiles": fam_tiles}, f, protocol=pickle.HIGHEST_PROTOCOL)
+            print(f"  [Test1000 CACHED] {prefix} -> {cache_p} ({cache_p.stat().st_size / 1e6:.1f} MB)", flush=True)
+
+        for cp, preds in zip(fam_ckpts, fam_preds):
+            ckpt_hashes[str(cp)] = {"sha256": fam_hashes[str(cp)], "weight": w_f}
             per_model_preds.append(preds)
             model_weights.append(w_f)
-            shapes_all = shapes
-            total_tiles += tiles
 
     staged = args.out_dir / "results.zip.tmp"
     dest = args.out_dir / "results.zip"
