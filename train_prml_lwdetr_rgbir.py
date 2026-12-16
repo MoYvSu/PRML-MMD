@@ -66,9 +66,10 @@ class DualRGBIRLwDetrConvEncoder(nn.Module):
 
     def _encode_one(self, enc: nn.Module, x: torch.Tensor) -> list[torch.Tensor]:
         if self.grad_ckpt and self.training and x.requires_grad:
-            feats = torch.utils.checkpoint.checkpoint(lambda inp: enc.backbone(inp).feature_maps, x, use_reentrant=False)
-        else:
-            feats = enc.backbone(x).feature_maps
+            return torch.utils.checkpoint.checkpoint(
+                lambda inp: enc.projector(enc.backbone(inp).feature_maps), x, use_reentrant=False
+            )
+        feats = enc.backbone(x).feature_maps
         return enc.projector(feats)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
@@ -415,8 +416,9 @@ def train(args) -> None:
             if a["mAP50-95"] > best_map:
                 best_map = a["mAP50-95"]
                 best_eval = ev
+                bf16_sd = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
                 torch.save(
-                    {"epoch": epoch, "arch": "lwdetr_rgbir_dual", "mAP50-95": best_map, "model_state_dict": ema.ema.state_dict()},
+                    {"epoch": epoch, "arch": "lwdetr_rgbir_dual", "mAP50-95": best_map, "model_state_dict": bf16_sd},
                     run_dir / "weights/best.pt",
                 )
                 (run_dir / "best_eval.json").write_text(json.dumps(ev, indent=2) + "\n", encoding="utf-8")
@@ -434,20 +436,16 @@ def train(args) -> None:
                 flush=True,
             )
 
-    torch.save(
-        {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "model_state_dict": ema.ema.state_dict()},
-        run_dir / "weights/last.pt",
-    )
-
     if swa_states:
         swa_sd = average_state_dicts(swa_states)
+        swa_bf16 = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in swa_sd.items()}
         swa_path = run_dir / "weights/swa.pt"
         if not args.full_data:
             ema.ema.load_state_dict(swa_sd, strict=True)
             ev_swa = evaluate(ema.ema, val_loader, max_det=args.max_det)
             sa = ev_swa["all"]
             torch.save(
-                {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": sa["mAP50-95"], "model_state_dict": swa_sd},
+                {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": sa["mAP50-95"], "model_state_dict": swa_bf16},
                 swa_path,
             )
             (run_dir / "swa_eval.json").write_text(json.dumps(ev_swa, indent=2) + "\n", encoding="utf-8")
@@ -458,7 +456,7 @@ def train(args) -> None:
             )
         else:
             torch.save(
-                {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": None, "model_state_dict": swa_sd},
+                {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "swa_count": len(swa_states), "mAP50-95": None, "model_state_dict": swa_bf16},
                 swa_path,
             )
 
@@ -510,9 +508,9 @@ def main() -> None:
     p.add_argument("--multi-scale", action="store_true")
     p.add_argument("--close-mosaic-epochs", type=int, default=4)
     p.add_argument("--swa-epochs", type=int, default=4)
-    p.add_argument("--epochs", type=int, default=26)
-    p.add_argument("--batch", type=int, default=4)
-    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--epochs", type=int, default=24)
+    p.add_argument("--batch", type=int, default=2)
+    p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--grad-ckpt", action="store_true")
     p.add_argument("--img-h", type=int, default=704)
     p.add_argument("--img-w", type=int, default=1280)
