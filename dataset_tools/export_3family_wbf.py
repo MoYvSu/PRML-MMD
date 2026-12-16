@@ -186,7 +186,11 @@ def eval_3fam_oof(c_coco: dict, l_coco: dict, l_o365: dict, l_deim: dict, weight
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=Path, default=ROOT / "results/1214_3family_cv15_wbf")
+    ap.add_argument("--family2-prefix", default="1213_obj365_rgbir")
+    ap.add_argument("--family-weights", nargs=3, type=float, default=[1.0, 1.0, 1.25])
+    ap.add_argument("--wbf-iou", type=float, default=0.65)
     ap.add_argument("--batch", type=int, default=6)
+    ap.add_argument("--skip-oof", action="store_true")
     ap.add_argument("--skip-export", action="store_true")
     args = ap.parse_args()
 
@@ -194,71 +198,76 @@ def main() -> None:
     torch.set_num_threads(4)
     local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
 
-    print("=== [1] Loading/Building 2,000-img OOF Caches for All 3 Families ===", flush=True)
-    c_coco = ensure_oof_cache("1211_rgbir_cv5", ROOT / "runs/1211_rgbir_cv5_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
-    c_o365 = ensure_oof_cache("1213_obj365_rgbir", ROOT / "runs/1213_obj365_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
-    c_deim = ensure_oof_cache("1214_deimv2_rgbir", ROOT / "runs/1214_deimv2_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=True, batch_size=args.batch)
+    best_cfg = (tuple(float(x) for x in args.family_weights), float(args.wbf_iou))
+    best_s = None
 
-    l_coco = build_local_dict(c_coco, local_cfg, pre_k=200)
-    l_o365 = build_local_dict(c_o365, local_cfg, pre_k=200)
-    l_deim = build_local_dict(c_deim, local_cfg, pre_k=200)
+    if not args.skip_oof:
+        print("=== [1] Loading/Building 2,000-img OOF Caches for All 3 Families ===", flush=True)
+        c_coco = ensure_oof_cache("1211_rgbir_cv5", ROOT / "runs/1211_rgbir_cv5_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
+        c_o365 = ensure_oof_cache(args.family2_prefix, ROOT / f"runs/{args.family2_prefix}_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
+        c_deim = ensure_oof_cache("1214_deimv2_rgbir", ROOT / "runs/1214_deimv2_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=True, batch_size=args.batch)
 
-    print("\n=== [2] 2,000-Image Unseen OOF Benchmark: 1-Fam vs 2-Fam vs 3-Fam ===", flush=True)
-    s_c, pf_c, m_c = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 0.0, 0.0), 0.60)
-    s_o, pf_o, m_o = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 1.0, 0.0), 0.60)
-    s_d, pf_d, m_d = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 0.0, 1.0), 0.60)
-    s_2, pf_2, m_2 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 1.0, 0.0), 0.60)
+        l_coco = build_local_dict(c_coco, local_cfg, pre_k=200)
+        l_o365 = build_local_dict(c_o365, local_cfg, pre_k=200)
+        l_deim = build_local_dict(c_deim, local_cfg, pre_k=200)
 
-    print(f"  [1-Fam D-FINE obj2coco] OOF={s_c} | folds={pf_c}", flush=True)
-    print(f"  [1-Fam D-FINE obj365  ] OOF={s_o} | folds={pf_o}", flush=True)
-    print(f"  [1-Fam DEIMv2-DINOv3-X] OOF={s_d} | folds={pf_d}", flush=True)
-    print(f"  [2-Fam coco + obj365  ] OOF={s_2} | folds={pf_2}", flush=True)
+        print("\n=== [2] 2,000-Image Unseen OOF Benchmark: 1-Fam vs 2-Fam vs 3-Fam ===", flush=True)
+        s_c, pf_c, m_c = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 0.0, 0.0), 0.60)
+        s_o, pf_o, m_o = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 1.0, 0.0), 0.60)
+        s_d, pf_d, m_d = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (0.0, 0.0, 1.0), 0.60)
+        s_2, pf_2, m_2 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, (1.0, 1.0, 0.0), 0.60)
 
-    print("\n  Per-class 2,000-img OOF Local+PP across the 3 families:", flush=True)
-    for cname in CLASS_NAMES:
-        vc = m_c["per_class"][cname]["mAP50-95"]
-        vo = m_o["per_class"][cname]["mAP50-95"]
-        vd = m_d["per_class"][cname]["mAP50-95"]
-        print(f"    {cname:12s}: obj2coco={vc:.4f} | obj365={vo:.4f} | DEIMv2={vd:.4f}", flush=True)
+        print(f"  [1-Fam D-FINE obj2coco] OOF={s_c} | folds={pf_c}", flush=True)
+        print(f"  [1-Fam {args.family2_prefix:15s}] OOF={s_o} | folds={pf_o}", flush=True)
+        print(f"  [1-Fam DEIMv2-DINOv3-X] OOF={s_d} | folds={pf_d}", flush=True)
+        print(f"  [2-Fam coco + fam2    ] OOF={s_2} | folds={pf_2}", flush=True)
 
-    grid = [
-        ((1.0, 1.0, 0.75), 0.60),
-        ((1.0, 1.0, 1.0), 0.60),
-        ((1.0, 1.0, 1.25), 0.60),
-        ((1.0, 1.0, 1.0), 0.65),
-        ((1.0, 1.0, 1.25), 0.65),
-        ((1.0, 0.9, 1.1), 0.65),
-    ]
-    best_cfg, best_s, best_m = None, None, None
-    sweep = []
-    print("\n  3-Family OOF Sweep (require >=4/5 folds beating 2-Family):", flush=True)
-    for ws, iou_t in grid:
-        s3, pf3, m3 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, ws, iou_t)
-        wins2 = sum(1 for k in range(5) if pf3[k] > pf_2[k])
-        diff2 = round(s3["mAP50-95"] - s_2["mAP50-95"], 5)
-        diff1 = round(s3["mAP50-95"] - s_c["mAP50-95"], 5)
-        sweep.append({"weights": list(ws), "wbf_iou": iou_t, "oof": s3, "folds": pf3, "wins_vs_2fam": wins2, "diff_vs_2fam": diff2, "diff_vs_coco": diff1})
-        print(f"    w={ws} iou={iou_t:.2f} | OOF={s3['mAP50-95']:.5f} (vs2fam={diff2:+.5f}, vsCoco={diff1:+.5f}, d9={s3['dense9']:.5f}, r3={s3['rare3']:.5f}, m75={s3['mAP75']:.4f}) | wins={wins2}/5", flush=True)
-        if wins2 >= 4 and (best_s is None or s3["mAP50-95"] > best_s["mAP50-95"]):
-            best_cfg = (ws, iou_t)
-            best_s = s3
-            best_m = m3
+        print("\n  Per-class 2,000-img OOF Local+PP across the 3 families:", flush=True)
+        for cname in CLASS_NAMES:
+            vc = m_c["per_class"][cname]["mAP50-95"]
+            vo = m_o["per_class"][cname]["mAP50-95"]
+            vd = m_d["per_class"][cname]["mAP50-95"]
+            print(f"    {cname:12s}: obj2coco={vc:.4f} | fam2={vo:.4f} | DEIMv2={vd:.4f}", flush=True)
 
-    audit = {
-        "single_families": {"obj2coco": s_c, "obj365": s_o, "deimv2": s_d},
-        "two_family": {"oof": s_2, "folds": pf_2},
-        "three_family_sweep": sweep,
-        "selected": {"weights": list(best_cfg[0]), "wbf_iou": best_cfg[1], "oof": best_s} if best_cfg else None,
-    }
-    audit_path = ROOT / "runs/1214_deimv2_rgbir_oof/oof_3family_summary.json"
-    audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
-    print(f"\nSaved 3-family OOF summary -> {audit_path}", flush=True)
+        grid = [
+            ((1.0, 1.0, 0.75), 0.60),
+            ((1.0, 1.0, 1.0), 0.60),
+            ((1.0, 1.0, 1.25), 0.60),
+            ((1.0, 1.0, 1.0), 0.65),
+            ((1.0, 1.0, 1.25), 0.65),
+            ((1.0, 0.9, 1.1), 0.65),
+        ]
+        best_cfg, best_s, best_m = None, None, None
+        sweep = []
+        print("\n  3-Family OOF Sweep (require >=4/5 folds beating 2-Family):", flush=True)
+        for ws, iou_t in grid:
+            s3, pf3, m3 = eval_3fam_oof(c_coco, l_coco, l_o365, l_deim, ws, iou_t)
+            wins2 = sum(1 for k in range(5) if pf3[k] > pf_2[k])
+            diff2 = round(s3["mAP50-95"] - s_2["mAP50-95"], 5)
+            diff1 = round(s3["mAP50-95"] - s_c["mAP50-95"], 5)
+            sweep.append({"weights": list(ws), "wbf_iou": iou_t, "oof": s3, "folds": pf3, "wins_vs_2fam": wins2, "diff_vs_2fam": diff2, "diff_vs_coco": diff1})
+            print(f"    w={ws} iou={iou_t:.2f} | OOF={s3['mAP50-95']:.5f} (vs2fam={diff2:+.5f}, vsCoco={diff1:+.5f}, d9={s3['dense9']:.5f}, r3={s3['rare3']:.5f}, m75={s3['mAP75']:.4f}) | wins={wins2}/5", flush=True)
+            if wins2 >= 4 and (best_s is None or s3["mAP50-95"] > best_s["mAP50-95"]):
+                best_cfg = (ws, iou_t)
+                best_s = s3
+                best_m = m3
+
+        audit = {
+            "single_families": {"obj2coco": s_c, args.family2_prefix: s_o, "deimv2": s_d},
+            "two_family": {"oof": s_2, "folds": pf_2},
+            "three_family_sweep": sweep,
+            "selected": {"weights": list(best_cfg[0]), "wbf_iou": best_cfg[1], "oof": best_s} if best_cfg else None,
+        }
+        audit_path = ROOT / f"runs/{args.family2_prefix}_oof/oof_3family_summary.json"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+        print(f"\nSaved 3-family OOF summary -> {audit_path}", flush=True)
 
     if args.skip_export or best_cfg is None:
         return
 
     ws_sel, iou_sel = best_cfg
-    print(f"\n=== [3] Exporting 15-Model 3-Family WBF (weights={ws_sel}, iou={iou_sel}) -> {args.out_dir} ===", flush=True)
+    print(f"\n=== [3] Exporting 15-Model 3-Family WBF (fam2={args.family2_prefix}, weights={ws_sel}, iou={iou_sel}) -> {args.out_dir} ===", flush=True)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     all_images = sorted(p for p in DEFAULT_TEST_DIR.iterdir() if p.suffix.lower() in (".jpg", ".png"))
     expected = {f"{p.stem}.txt" for p in all_images}
@@ -272,7 +281,7 @@ def main() -> None:
     ckpt_hashes = {}
     total_tiles = 0
 
-    for fam_idx, (prefix, is_dv) in enumerate([("1211_rgbir_cv5", False), ("1213_obj365_rgbir", False), ("1214_deimv2_rgbir", True)]):
+    for fam_idx, (prefix, is_dv) in enumerate([("1211_rgbir_cv5", False), (args.family2_prefix, False), ("1214_deimv2_rgbir", True)]):
         w_f = float(ws_sel[fam_idx])
         for k in range(5):
             cp = ROOT / f"runs/{prefix}_f{k}/weights/swa.pt"
