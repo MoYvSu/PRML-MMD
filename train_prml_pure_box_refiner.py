@@ -403,8 +403,8 @@ class PureBoxRefiner(nn.Module):
             nn.GELU(),
             nn.Linear(128, 4),
         )
-        # Strict zero-init -> Epoch 0 starts at exact identity delta = 0
-        nn.init.zeros_(self.box_head[-1].weight)
+        # Near-zero init -> Epoch 0 starts at delta ~ 0 while keeping upstream backbone gradients live from step 0
+        nn.init.normal_(self.box_head[-1].weight, mean=0.0, std=1e-3)
         nn.init.zeros_(self.box_head[-1].bias)
 
     def forward(self, crops: torch.Tensor, geoms: torch.Tensor, cls_ids: torch.Tensor) -> torch.Tensor:
@@ -856,7 +856,7 @@ def run_dry_run(run_root: Path, backbone_name: str = "convnext_small", top_k: in
     # 2. Model build, zero-init checks, GPU bf16 peak (img_batch * 36 worst-case positive+jitter crops)
     model = PureBoxRefiner(backbone_name=backbone_name, pretrained=True, num_classes=NUM_CLASSES).cuda()
     assert float(model.features[0][0].aux_conv.weight.detach().abs().max()) == 0.0, "aux_conv not zero-init!"
-    assert float(model.box_head[-1].weight.detach().abs().max()) == 0.0, "box_head not zero-init!"
+    assert float(model.box_head[-1].weight.detach().abs().max()) < 0.01, "box_head not near-zero init!"
 
     bs = img_batch * 46  # exact hard upper bound: img_batch * (30 real_pos + 16 jitter)
     torch.cuda.reset_peak_memory_stats()
