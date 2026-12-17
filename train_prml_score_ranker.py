@@ -56,7 +56,7 @@ from train_prml_roi_refiner import (  # noqa: E402
     extract_7ch_roi_crop,
     read_rgb_ir_arrays,
     resolve_vis_path,
-    set_seed,
+    seed_everything,
     summarize,
     write_submission_zip,
 )
@@ -651,7 +651,7 @@ def train_one_fold(
     context_scale: float = RANKER_CONTEXT_SCALE,
     seed: int = 20261217,
 ) -> dict:
-    set_seed(seed + fold * 101)
+    seed_everything(seed + fold * 101)
     fold_dir = run_root / f"f{fold}"
     wt_dir = run_root / "weights"
     fold_dir.mkdir(parents=True, exist_ok=True)
