@@ -153,8 +153,8 @@ def flip_boxes_x(boxes: np.ndarray, orig_w: int) -> np.ndarray:
 
 def summarize(m: dict) -> dict:
     pc = m["per_class"]
-    d9 = float(np.mean([pc[c]["mAP50-95"] for c in DENSE9]))
-    r3 = float(np.mean([pc[c]["mAP50-95"] for c in RARE3]))
+    d9 = float(np.mean([pc.get(c, {"mAP50-95": 0.0})["mAP50-95"] for c in DENSE9]))
+    r3 = float(np.mean([pc.get(c, {"mAP50-95": 0.0})["mAP50-95"] for c in RARE3]))
     return {
         "mAP50-95": round(m["mAP50-95"], 5),
         "mAP50": round(m["mAP50"], 4),
