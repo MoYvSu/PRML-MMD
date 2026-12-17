@@ -1163,7 +1163,8 @@ def train_one_fold(
     run_root: Path,
     backbone_name: str = "convnext_small",
     epochs: int = 12,
-    img_batch: int = 4,
+    img_batch: int = 2,
+    grad_accum: int = 2,
     eval_img_batch: int = 4,
     max_crop_batch: int = 192,
     workers: int = 4,
@@ -1229,7 +1230,8 @@ def train_one_fold(
         ],
         weight_decay=1e-4,
     )
-    total_steps = max(1, epochs * len(train_loader))
+    opt_steps_per_ep = max(1, math.ceil(len(train_loader) / max(1, grad_accum)))
+    total_steps = max(1, epochs * opt_steps_per_ep)
     warmup_steps = max(1, int(0.08 * total_steps))
 
     def _lr_lambda(step: int) -> float:
@@ -1258,21 +1260,23 @@ def train_one_fold(
         model.train()
         sums = {"tot": 0.0, "fused": 0.0, "vis": 0.0, "box": 0.0}
         nb = 0
-        for batch in train_loader:
+        optimizer.zero_grad(set_to_none=True)
+        for bi, batch in enumerate(train_loader, start=1):
             if len(batch["crops"]) == 0:
                 continue
             batch_g = {k: (v.cuda(non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = model(batch_g["crops"], batch_g["geoms"], batch_g["cls_ids"], batch_g["priors"])
                 loss, st = compute_refiner_loss(out, batch_g)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            optimizer.step()
-            scheduler.step()
+            (loss / float(max(1, grad_accum))).backward()
             for k in sums:
                 sums[k] += st[k]
             nb += 1
+            if (bi % max(1, grad_accum) == 0) or (bi == len(train_loader)):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
 
         avgs = {k: sums[k] / max(1, nb) for k in sums}
         roi_outs = predict_records(
@@ -1430,13 +1434,13 @@ def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small"
     kept_tiny = apply_box_delta_np(tiny_box, shrink_d, (1080, 1920), beta=1.0, preserve_min_max_side=12.0)
     assert float(max(kept_tiny[0, 2] - kept_tiny[0, 0], kept_tiny[0, 3] - kept_tiny[0, 1])) >= 12.0
 
-    # 2. Model build, decoupled stem zero-init check, GPU bf16 train peak (304 crops), edge cases
+    # 2. Model build, decoupled stem zero-init check, GPU bf16 train peak (img_batch=2 -> 152 crops), edge cases
     model = CascadeROIVisualRefiner(backbone_name=backbone_name, pretrained=True, num_classes=12).cuda()
-    assert float(model.features[0][0].aux_conv.weight.abs().max()) == 0.0, "IR+Mask aux_conv not zero-init!"
-    assert float(model.box_head[-1].weight.abs().max()) == 0.0, "box_head not zero-init!"
+    assert float(model.features[0][0].aux_conv.weight.detach().abs().max()) == 0.0, "IR+Mask aux_conv not zero-init!"
+    assert float(model.box_head[-1].weight.detach().abs().max()) == 0.0, "box_head not zero-init!"
 
     for edge_name, real_frac, box_frac in (("normal_peak", 0.8, 0.5), ("zero_real", 0.0, 0.5), ("zero_pos_box", 0.8, 0.0)):
-        bs = 304 if edge_name == "normal_peak" else 32
+        bs = 152 if edge_name == "normal_peak" else 32
         torch.cuda.reset_peak_memory_stats()
         crops_t = torch.randn(bs, 7, CROP_SIZE, CROP_SIZE, device="cuda")
         geoms_t = torch.randn(bs, GEOM_DIM, device="cuda")
@@ -1702,7 +1706,8 @@ def main() -> None:
     ap.add_argument("--ckpt-kind", choices=("last", "best"), default="last")
     ap.add_argument("--folds", nargs="+", type=int, default=[0])
     ap.add_argument("--epochs", type=int, default=12)
-    ap.add_argument("--img-batch", type=int, default=4)
+    ap.add_argument("--img-batch", type=int, default=2)
+    ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--eval-img-batch", type=int, default=4)
     ap.add_argument("--max-crop-batch", type=int, default=192)
     ap.add_argument("--workers", type=int, default=4)
@@ -1754,6 +1759,7 @@ def main() -> None:
                 backbone_name=args.backbone,
                 epochs=args.epochs,
                 img_batch=args.img_batch,
+                grad_accum=args.grad_accum,
                 eval_img_batch=args.eval_img_batch,
                 max_crop_batch=args.max_crop_batch,
                 workers=args.workers,
