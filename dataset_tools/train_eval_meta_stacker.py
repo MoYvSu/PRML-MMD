@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 
 from multimodal_config import ROOT
-from dataset_tools.stage1_oof_cache_and_export import DENSE9, RARE3, summarize
+from dataset_tools.stage1_oof_cache_and_export import DENSE9, RARE3, summarize, wbf_weighted
 from train_prml_dfine_3modal import (
     CLASS_NAMES,
     DEFAULT_TEST_DIR,
@@ -91,34 +91,40 @@ def cluster_image_with_features(
             continue
         all_b.sort(key=lambda x: -x[0])
         clusters: list[dict] = []
+        c_boxes_buf = np.empty((len(all_b), 4), dtype=np.float32)
+        n_cl = 0
         for wsc, sc, x1, y1, x2, y2, vi in all_b:
             box = np.array([x1, y1, x2, y2], dtype=np.float32)
             best_ci = -1
             best_iou = iou_thr
-            if clusters:
-                c_boxes = np.stack([c["wbox"] for c in clusters], axis=0)
-                ious = _overlap(box[None, :], c_boxes)[0]
-                for idx, ov in enumerate(ious):
-                    if ov >= best_iou and (vi not in clusters[idx]["views"]):
-                        best_iou = float(ov)
-                        best_ci = idx
+            if n_cl > 0:
+                ious = _overlap(box[None, :], c_boxes_buf[:n_cl])[0]
+                for idx in np.flatnonzero(ious >= best_iou):
+                    ov = float(ious[idx])
+                    if ov >= best_iou and (vi not in clusters[int(idx)]["views"]):
+                        best_iou = ov
+                        best_ci = int(idx)
             if best_ci >= 0:
                 cl = clusters[best_ci]
                 cl["views"].add(vi)
                 cl["sum_w"] += wsc
                 cl["sum_wb"] += wsc * box
                 cl["wbox"] = cl["sum_wb"] / max(1e-8, cl["sum_w"])
+                c_boxes_buf[best_ci] = cl["wbox"]
                 cl["member_boxes"].append(box)
                 cl["member_raw_sc"].append(sc)
                 cl["member_vi"].append(vi)
             else:
+                wb = box.copy()
+                c_boxes_buf[n_cl] = wb
+                n_cl += 1
                 clusters.append(
                     {
                         "cls": ci,
                         "views": {vi},
                         "sum_w": wsc,
                         "sum_wb": wsc * box,
-                        "wbox": box.copy(),
+                        "wbox": wb,
                         "member_boxes": [box],
                         "member_raw_sc": [sc],
                         "member_vi": [vi],
@@ -427,6 +433,10 @@ def main() -> None:
     for cp in args.oof_caches:
         with open(ROOT / cp, "rb") as f:
             oof_fams.append(pickle.load(f))
+    for k in range(5):
+        stems0 = [r["stem"] for r in oof_fams[0][k]]
+        for fi in range(1, n_fams):
+            assert [r["stem"] for r in oof_fams[fi][k]] == stems0, f"OOF stem mismatch in fold {k} for family {fi}"
 
     print(f"=== Building Multi-Family Cluster Features on 2,000 OOF Images (fams={n_fams}, hflip={args.use_hflip}) ===", flush=True)
     fold_items = {k: [] for k in range(5)}
@@ -556,20 +566,26 @@ def main() -> None:
             name = f"{p.stem}.txt"
             rec0 = test_fams[0]["folds"][0][idx]
             assert rec0["stem"] == p.stem
+            for fi in range(1, n_fams):
+                assert test_fams[fi]["folds"][0][idx]["stem"] == p.stem, f"Test1000 stem mismatch for family {fi}"
             h, w = rec0["hw"]
+            # Collapse 5 folds within each family into 1 family-level view so Test1000 matches OOF view-count/weight semantics 1:1
             views, v_fids, v_hf, v_ws = [], [], [], []
             for fi in range(n_fams):
                 wf = float(args.family_weights[fi])
-                for k in range(5):
-                    views.append(test_locs[fi][k][idx])
+                fam_orig_5 = [test_locs[fi][k][idx] for k in range(5)]
+                fam_orig_agg = wbf_weighted(fam_orig_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200)
+                views.append(fam_orig_agg)
+                v_fids.append(fi)
+                v_hf.append(False)
+                v_ws.append(wf)
+                if args.use_hflip:
+                    fam_hf_5 = [test_fams[fi]["folds"][k][idx]["hflip_g"][:200] for k in range(5)]
+                    fam_hf_agg = wbf_weighted(fam_hf_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200)
+                    views.append(fam_hf_agg)
                     v_fids.append(fi)
-                    v_hf.append(False)
-                    v_ws.append(wf)
-                    if args.use_hflip:
-                        views.append(test_fams[fi]["folds"][k][idx]["hflip_g"][:200])
-                        v_fids.append(fi)
-                        v_hf.append(True)
-                        v_ws.append(wf * args.hflip_ratio)
+                    v_hf.append(True)
+                    v_ws.append(wf * args.hflip_ratio)
             preds, feats = cluster_image_with_features(
                 views, v_fids, v_hf, v_ws, n_fams, (h, w), rec0["ext"] == ".jpg", iou_thr=args.wbf_iou
             )
@@ -609,6 +625,8 @@ def main() -> None:
             at_cap += int(len(values) == 100)
 
     assert written == expected
+    with ZipFile(staged) as archive:
+        assert set(archive.namelist()) == expected and len(archive.namelist()) == 1000 and archive.testzip() is None
     staged.replace(dest)
     h_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
     rep = {

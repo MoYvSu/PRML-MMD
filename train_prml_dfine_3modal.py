@@ -597,6 +597,8 @@ class PRMLThreeModalDataset(Dataset):
         self.img_w = img_w
         self.train = train
         self.ablation = ablation
+        if mosaic_prob > 0.0 and include_raw_int:
+            raise ValueError("mosaic_prob > 0 is incompatible with include_raw_int=True (2ch mosaic depth canvas).")
         self.mosaic_prob = mosaic_prob
         self.include_raw_int = include_raw_int
         self.dedup_gt_iou = dedup_gt_iou if train else 0.0

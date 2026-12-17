@@ -94,7 +94,7 @@ class DualRGBIRLwDetrConvEncoder(nn.Module):
         ir_feats = self._encode_one(self.ir_encoder, ir_n)
 
         out = []
-        for fr, fi, fuse in zip(rgb_feats, ir_feats, self.fusions):
+        for fr, fi, fuse in zip(rgb_feats, ir_feats, self.fusions, strict=True):
             fused = fuse(fr, fi, rgb_valid, ir_valid)
             mask = nn.functional.interpolate(pixel_mask[None].float(), size=fused.shape[-2:]).to(torch.bool)[0]
             out.append((fused, mask))
@@ -435,6 +435,13 @@ def train(args) -> None:
                 f"R={a['recall@0.25']:.3f} tiny={a['tiny_matched']} | auxE={energies} | {dt:.1f}s{marker}",
                 flush=True,
             )
+
+    if args.full_data or not swa_states:
+        last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+        torch.save(
+            {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "model_state_dict": last_bf16},
+            run_dir / "weights/last.pt",
+        )
 
     if swa_states:
         swa_sd = average_state_dicts(swa_states)

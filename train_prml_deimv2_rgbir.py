@@ -80,7 +80,7 @@ class DualRGBIRDeimv2ConvEncoder(nn.Module):
 
         rgb_feats = self.rgb_encoder(rgb_n, **kwargs)
         ir_feats = self.ir_encoder(ir_n, **kwargs)
-        return [fuse(fr, fi, rgb_valid, ir_valid) for fr, fi, fuse in zip(rgb_feats, ir_feats, self.fusions)]
+        return [fuse(fr, fi, rgb_valid, ir_valid) for fr, fi, fuse in zip(rgb_feats, ir_feats, self.fusions, strict=True)]
 
     def injection_energies(self) -> list[float]:
         return [round(f.last_ir_weight, 4) for f in self.fusions]

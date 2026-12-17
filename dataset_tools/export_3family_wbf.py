@@ -196,7 +196,9 @@ def main() -> None:
 
     cv2.setNumThreads(1)
     torch.set_num_threads(4)
-    local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+    local_cfg_path = ROOT / "config/infer/local_g3_42x45.json"
+    local_cfg_sha = sha256_file(local_cfg_path)
+    local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
 
     best_cfg = (tuple(float(x) for x in args.family_weights), float(args.wbf_iou))
     best_s = None
@@ -206,6 +208,9 @@ def main() -> None:
         c_coco = ensure_oof_cache("1211_rgbir_cv5", ROOT / "runs/1211_rgbir_cv5_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
         c_o365 = ensure_oof_cache(args.family2_prefix, ROOT / f"runs/{args.family2_prefix}_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=False, batch_size=args.batch)
         c_deim = ensure_oof_cache("1214_deimv2_rgbir", ROOT / "runs/1214_deimv2_rgbir_oof/oof_cache_swa_k200.pkl", local_cfg, is_deimv2=True, batch_size=args.batch)
+        for k in range(5):
+            st0 = [r["stem"] for r in c_coco[k]]
+            assert [r["stem"] for r in c_o365[k]] == st0 and [r["stem"] for r in c_deim[k]] == st0, f"OOF stem mismatch in fold {k}"
 
         l_coco = build_local_dict(c_coco, local_cfg, pre_k=200)
         l_o365 = build_local_dict(c_o365, local_cfg, pre_k=200)
@@ -291,7 +296,12 @@ def main() -> None:
             try:
                 with open(cache_p, "rb") as f:
                     cached = pickle.load(f)
-                if cached.get("ckpt_hashes") == fam_hashes and len(cached.get("preds", [])) == 5:
+                if (
+                    cached.get("ckpt_hashes") == fam_hashes
+                    and cached.get("local_cfg_sha256") == local_cfg_sha
+                    and cached.get("img_hw") == [704, 1280]
+                    and len(cached.get("preds", [])) == 5
+                ):
                     fam_preds = cached["preds"]
                     shapes_all = cached["shapes"]
                     total_tiles += int(cached.get("tiles", 0))
@@ -313,7 +323,18 @@ def main() -> None:
             total_tiles += fam_tiles
             cache_p.parent.mkdir(parents=True, exist_ok=True)
             with open(cache_p, "wb") as f:
-                pickle.dump({"ckpt_hashes": fam_hashes, "preds": fam_preds, "shapes": shapes_all, "tiles": fam_tiles}, f, protocol=pickle.HIGHEST_PROTOCOL)
+                pickle.dump(
+                    {
+                        "ckpt_hashes": fam_hashes,
+                        "local_cfg_sha256": local_cfg_sha,
+                        "img_hw": [704, 1280],
+                        "preds": fam_preds,
+                        "shapes": shapes_all,
+                        "tiles": fam_tiles,
+                    },
+                    f,
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
             print(f"  [Test1000 CACHED] {prefix} -> {cache_p} ({cache_p.stat().st_size / 1e6:.1f} MB)", flush=True)
 
         for cp, preds in zip(fam_ckpts, fam_preds):
