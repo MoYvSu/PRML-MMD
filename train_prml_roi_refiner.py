@@ -318,13 +318,28 @@ def pairwise_giou_loss(pred_xyxy: torch.Tensor, gt_xyxy: torch.Tensor) -> torch.
     return (1.0 - giou).clamp(min=0.0, max=2.0)
 
 
-def jitter_gt_box(gt_xyxy: np.ndarray, hw: tuple[int, int], rng: random.Random) -> np.ndarray | None:
-    """Generate a realistic perturbed box around GT with IoU in [0.42, 0.92] and |delta| <= BOX_DELTA_CLAMP."""
+def jitter_gt_box(gt_xyxy: np.ndarray, hw: tuple[int, int], rng: random.Random, tight: bool = False) -> np.ndarray | None:
+    """Generate a realistic perturbed box around GT (loose IoU in [0.42, 0.92] or tight identity IoU in [0.90, 1.00])."""
     h, w = float(hw[0]), float(hw[1])
     x1, y1, x2, y2 = [float(v) for v in gt_xyxy]
     bw, bh = x2 - x1, y2 - y1
     if bw < 6.0 or bh < 6.0:
         return None
+    if tight:
+        for _ in range(4):
+            j1 = rng.uniform(-0.035, 0.035)
+            j2 = rng.uniform(-0.035, 0.035)
+            j3 = rng.uniform(-0.035, 0.035)
+            j4 = rng.uniform(-0.035, 0.035)
+            nx1 = max(0.0, min(x1 + j1 * bw, w - 4.0))
+            ny1 = max(0.0, min(y1 + j2 * bh, h - 4.0))
+            nx2 = max(nx1 + 4.0, min(x2 + j3 * bw, w))
+            ny2 = max(ny1 + 4.0, min(y2 + j4 * bh, h))
+            cand = np.array([nx1, ny1, nx2, ny2], dtype=np.float32)
+            iou = float(_overlap(cand[None, :], gt_xyxy[None, :])[0, 0])
+            if iou >= 0.90:
+                return cand
+        return gt_xyxy.astype(np.float32).copy()
     for _ in range(6):
         j1 = rng.uniform(-0.24, 0.24)
         j2 = rng.uniform(-0.24, 0.24)
@@ -634,6 +649,7 @@ class ImageGroupedROIDataset(Dataset):
         top_k: int = 60,
         jitter_per_gt: int = 2,
         max_jitter_per_img: int = 16,
+        tight_gt_prob: float = 0.0,
         train: bool = True,
         zero_ir: bool = False,
         seed: int = 20261217,
@@ -644,6 +660,7 @@ class ImageGroupedROIDataset(Dataset):
         self.top_k = top_k
         self.jitter_per_gt = jitter_per_gt
         self.max_jitter_per_img = max_jitter_per_img
+        self.tight_gt_prob = float(tight_gt_prob)
         self.train = train
         self.zero_ir = zero_ir
         self.seed = seed
@@ -719,7 +736,7 @@ class ImageGroupedROIDataset(Dataset):
                 for _ in range(self.jitter_per_gt):
                     if added >= self.max_jitter_per_img:
                         break
-                    jb = jitter_gt_box(gt_arr[gi], (h, w), rng)
+                    jb = jitter_gt_box(gt_arr[gi], (h, w), rng, tight=(rng.random() < self.tight_gt_prob))
                     if jb is None:
                         continue
                     gt_b = gt_arr[gi].astype(np.float32)
@@ -816,12 +833,16 @@ class CascadeROIVisualRefiner(nn.Module):
     def __init__(
         self,
         backbone_name: str = "convnext_small",
+        arch_ver: str = "v1",
         pretrained: bool = True,
         num_classes: int = 12,
         prior_drop_p: float = 0.30,
         stochastic_depth_prob: float = 0.15,
     ):
         super().__init__()
+        if arch_ver not in ("v1", "v2"):
+            raise ValueError(f"Unsupported arch_ver={arch_ver!r}")
+        self.arch_ver = arch_ver
         if backbone_name == "convnext_small":
             weights = tv_models.ConvNeXt_Small_Weights.DEFAULT if pretrained else None
             net = tv_models.convnext_small(weights=weights, stochastic_depth_prob=stochastic_depth_prob)
@@ -842,14 +863,27 @@ class CascadeROIVisualRefiner(nn.Module):
         self.cls_emb = nn.Embedding(num_classes, 32)
         self.prior_drop_p = float(prior_drop_p)
 
-        # Preserve 4x4 spatial layout from 7x7 feature map for edge-accurate box regression
-        self.spatial_proj = nn.Sequential(
-            nn.Conv2d(feat_dim, 96, kernel_size=1, bias=False),
-            nn.GroupNorm(16, 96),
-            nn.GELU(),
-            nn.AdaptiveAvgPool2d((4, 4)),
-        )
-        spatial_dim = 96 * 16  # 1536
+        if arch_ver == "v1":
+            # v1: 4x4 spatial layout from 7x7 Stage-4 feature map
+            self.spatial_proj = nn.Sequential(
+                nn.Conv2d(feat_dim, 96, kernel_size=1, bias=False),
+                nn.GroupNorm(16, 96),
+                nn.GELU(),
+                nn.AdaptiveAvgPool2d((4, 4)),
+            )
+            spatial_dim = 96 * 16  # 1536
+        else:
+            # v2: Multi-scale FPN (Stage-2 28x28 Stride-8 + Stage-3 14x14 + Stage-4 7x7) -> 8x8 high-res spatial layout
+            s2_dim, s3_dim = feat_dim // 4, feat_dim // 2
+            self.lat_s2 = nn.Conv2d(s2_dim, 64, kernel_size=1, bias=False)
+            self.lat_s3 = nn.Conv2d(s3_dim, 64, kernel_size=1, bias=False)
+            self.lat_s4 = nn.Conv2d(feat_dim, 64, kernel_size=1, bias=False)
+            self.spatial_proj = nn.Sequential(
+                nn.Conv2d(192, 48, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(8, 48),
+                nn.GELU(),
+            )
+            spatial_dim = 48 * 64  # 3072
 
         # Pure visual + spatial + crop geometry + class box refiner (zero first-stage prior shortcut; zero-init output)
         self.box_head = nn.Sequential(
@@ -885,9 +919,24 @@ class CascadeROIVisualRefiner(nn.Module):
         )
 
     def forward(self, crops: torch.Tensor, geoms: torch.Tensor, cls_ids: torch.Tensor, priors: torch.Tensor) -> dict[str, torch.Tensor]:
-        fmap = self.features(crops)  # (N, C, 7, 7)
+        if self.arch_ver == "v1":
+            fmap = self.features(crops)  # (N, C, 7, 7)
+            spatial = self.spatial_proj(fmap).flatten(1)
+        else:
+            x = self.features[0](crops)
+            x = self.features[1](x)
+            x = self.features[2](x)
+            f_s2 = self.features[3](x)   # (N, C/4, 28, 28) Stride-8
+            x = self.features[4](f_s2)
+            f_s3 = self.features[5](x)   # (N, C/2, 14, 14) Stride-16
+            x = self.features[6](f_s3)
+            fmap = self.features[7](x)   # (N, C, 7, 7) Stride-32
+            p2 = F.adaptive_avg_pool2d(self.lat_s2(f_s2), (8, 8))
+            p3 = F.adaptive_avg_pool2d(self.lat_s3(f_s3), (8, 8))
+            p4 = F.interpolate(self.lat_s4(fmap), size=(8, 8), mode="bilinear", align_corners=False)
+            spatial = self.spatial_proj(torch.cat([p2, p3, p4], dim=1)).flatten(1)
+
         pooled = self.norm(self.avgpool(fmap).flatten(1))
-        spatial = self.spatial_proj(fmap).flatten(1)
         ce = self.cls_emb(cls_ids)
 
         delta = BOX_DELTA_CLAMP * torch.tanh(self.box_head(torch.cat([spatial, geoms, ce], dim=-1)))
@@ -1162,6 +1211,8 @@ def train_one_fold(
     oof_props: dict[int, list[dict]],
     run_root: Path,
     backbone_name: str = "convnext_small",
+    arch_ver: str = "v1",
+    tight_gt_prob: float = 0.0,
     epochs: int = 12,
     img_batch: int = 2,
     grad_accum: int = 2,
@@ -1194,6 +1245,7 @@ def train_one_fold(
         top_k=top_k,
         jitter_per_gt=2,
         max_jitter_per_img=16,
+        tight_gt_prob=tight_gt_prob,
         train=True,
         seed=seed + fold,
     )
@@ -1210,7 +1262,7 @@ def train_one_fold(
         loader_kw["prefetch_factor"] = 1
     train_loader = DataLoader(train_ds, **loader_kw)
 
-    model = CascadeROIVisualRefiner(backbone_name=backbone_name, pretrained=True, num_classes=len(CLASS_NAMES)).cuda()
+    model = CascadeROIVisualRefiner(backbone_name=backbone_name, arch_ver=arch_ver, pretrained=True, num_classes=len(CLASS_NAMES)).cuda()
     # Only zero-init IR+Mask aux_conv gets lr_head; pretrained RGB rgb_conv stays gently at lr_backbone
     aux_stem_params, bb_params, hd_params = [], [], []
     for n, p in model.named_parameters():
@@ -1282,7 +1334,7 @@ def train_one_fold(
         roi_outs = predict_records(
             model, val_recs, prior_mean, prior_std, top_k=top_k, img_batch=eval_img_batch, max_crop_batch=max_crop_batch, workers=workers, use_hflip_tta=False
         )
-        _, s_ep, nt_ep = eval_refiner_on_records(val_recs, roi_outs, alpha=0.35, beta=0.50, gamma=0.35)
+        _, s_ep, nt_ep = eval_refiner_on_records(val_recs, roi_outs, alpha=0.10, beta=0.10, gamma=0.35)
         dt = monotonic() - t0
         with open(csv_path, "a", newline="", encoding="utf-8") as cf:
             csv.writer(cf).writerow(
@@ -1295,6 +1347,7 @@ def train_one_fold(
             "epoch": epoch,
             "fold": fold,
             "backbone": backbone_name,
+            "arch_ver": arch_ver,
             "top_k": top_k,
             "prior_mean": torch.from_numpy(prior_mean),
             "prior_std": torch.from_numpy(prior_std),
@@ -1314,8 +1367,8 @@ def train_one_fold(
             marker = " *BEST*"
 
         print(
-            f"  [F{fold}] Ep {epoch:02d}/{epochs} | loss={avgs['tot']:.4f} (f={avgs['fused']:.4f} v={avgs['vis']:.4f} b={avgs['box']:.4f}) | "
-            f"val(a=.35,b=.5)={s_ep['mAP50-95']:.5f} (75={s_ep['mAP75']:.4f} d9={s_ep['dense9']:.5f} nt={nt_ep:.5f}) | {dt:.1f}s{marker}",
+            f"  [F{fold} {arch_ver}] Ep {epoch:02d}/{epochs} | loss={avgs['tot']:.4f} (f={avgs['fused']:.4f} v={avgs['vis']:.4f} b={avgs['box']:.4f}) | "
+            f"val(a=.10,b=.10)={s_ep['mAP50-95']:.5f} (75={s_ep['mAP75']:.4f} d9={s_ep['dense9']:.5f} nt={nt_ep:.5f}) | {dt:.1f}s{marker}",
             flush=True,
         )
 
@@ -1327,14 +1380,14 @@ def train_one_fold(
     best_roi_outs = predict_records(
         model, val_recs, prior_mean, prior_std, top_k=top_k, img_batch=eval_img_batch, max_crop_batch=max_crop_batch, workers=workers, use_hflip_tta=True, zero_ir=False
     )
-    noir_outs = predict_records(
-        model, val_recs, prior_mean, prior_std, top_k=top_k, img_batch=eval_img_batch, max_crop_batch=max_crop_batch, workers=workers, use_hflip_tta=True, zero_ir=True
-    )
 
     ck_last = _load_ckpt_weights_fp32(last_path)
     model.load_state_dict(ck_last["model_state_dict"], strict=True)
     last_roi_outs = predict_records(
         model, val_recs, prior_mean, prior_std, top_k=top_k, img_batch=eval_img_batch, max_crop_batch=max_crop_batch, workers=workers, use_hflip_tta=True, zero_ir=False
+    )
+    noir_outs = predict_records(
+        model, val_recs, prior_mean, prior_std, top_k=top_k, img_batch=eval_img_batch, max_crop_batch=max_crop_batch, workers=workers, use_hflip_tta=True, zero_ir=True
     )
 
     for fname, obj in (("val_roi_preds_best.pkl", best_roi_outs), ("val_roi_preds_last.pkl", last_roi_outs)):
@@ -1343,34 +1396,36 @@ def train_one_fold(
             pickle.dump({"top_k": top_k, "stems": [r["stem"] for r in val_recs], "outs": obj}, f, protocol=pickle.HIGHEST_PROTOCOL)
         pred_tmp.replace(fold_dir / fname)
 
-    # Diagnostic disentangled 4-way ablation on best.pt + unbiased last.pt comparison
+    # Diagnostic disentangled 4-way ablation on last.pt (unbiased fixed epoch) with fine small-step grid
     _, s_sc_only, nt_sc = max(
-        (eval_refiner_on_records(val_recs, best_roi_outs, alpha=a, beta=0.0) for a in (0.15, 0.25, 0.35, 0.50, 0.65)),
+        (eval_refiner_on_records(val_recs, last_roi_outs, alpha=a, beta=0.0) for a in (0.05, 0.10, 0.15, 0.20)),
         key=lambda x: x[1]["mAP50-95"],
     )
     _, s_bx_only, nt_bx = max(
-        (eval_refiner_on_records(val_recs, best_roi_outs, alpha=0.0, beta=b) for b in (0.25, 0.50, 0.75, 1.0)),
+        (eval_refiner_on_records(val_recs, last_roi_outs, alpha=0.0, beta=b) for b in (0.05, 0.10, 0.15, 0.20, 0.30)),
         key=lambda x: x[1]["mAP50-95"],
     )
     best_both = None
-    for a in (0.20, 0.35, 0.50, 0.65):
-        for b in (0.25, 0.50, 0.75, 1.0):
-            m_ab, s_ab, nt_ab = eval_refiner_on_records(val_recs, best_roi_outs, alpha=a, beta=b)
+    for a in (0.05, 0.10, 0.15, 0.20):
+        for b in (0.05, 0.10, 0.15, 0.20, 0.30):
+            m_ab, s_ab, nt_ab = eval_refiner_on_records(val_recs, last_roi_outs, alpha=a, beta=b)
             if best_both is None or s_ab["mAP50-95"] > best_both[2]["mAP50-95"]:
                 best_both = (a, b, s_ab, nt_ab, m_ab)
     a_best, b_best, s_both, nt_both, m_both = best_both
     _, s_noir, nt_noir = eval_refiner_on_records(val_recs, noir_outs, alpha=a_best, beta=b_best)
-    _, s_last_ab, nt_last_ab = eval_refiner_on_records(val_recs, last_roi_outs, alpha=a_best, beta=b_best)
+    _, s_best_ab, nt_best_ab = eval_refiner_on_records(val_recs, best_roi_outs, alpha=a_best, beta=b_best)
 
     report = {
         "fold": fold,
+        "arch_ver": arch_ver,
+        "tight_gt_prob": tight_gt_prob,
         "best_epoch": int(ck_best["epoch"]),
         "last_epoch": int(ck_last["epoch"]),
-        "note": "Diagnostic fold ablation (val-fold grid); see last_epoch_at_best_ab for fixed-epoch check.",
+        "note": "Diagnostic fold ablation on unbiased last.pt over small-step grid.",
         "base": {**s_base, "no_tri": nt_base},
-        "score_only_best": {**s_sc_only, "no_tri": nt_sc, "gain": round(s_sc_only["mAP50-95"] - s_base["mAP50-95"], 5)},
-        "box_only_best": {**s_bx_only, "no_tri": nt_bx, "gain": round(s_bx_only["mAP50-95"] - s_base["mAP50-95"], 5)},
-        "both_best": {
+        "score_only_last": {**s_sc_only, "no_tri": nt_sc, "gain": round(s_sc_only["mAP50-95"] - s_base["mAP50-95"], 5)},
+        "box_only_last": {**s_bx_only, "no_tri": nt_bx, "gain": round(s_bx_only["mAP50-95"] - s_base["mAP50-95"], 5)},
+        "both_last": {
             "alpha": a_best,
             "beta": b_best,
             **s_both,
@@ -1380,13 +1435,13 @@ def train_one_fold(
             "dense9_gain": round(s_both["dense9"] - s_base["dense9"], 5),
             "no_tri_gain": round(nt_both - nt_base, 5),
         },
-        "last_epoch_at_best_ab": {
-            **s_last_ab,
-            "no_tri": nt_last_ab,
-            "gain": round(s_last_ab["mAP50-95"] - s_base["mAP50-95"], 5),
-            "mAP75_gain": round(s_last_ab["mAP75"] - s_base["mAP75"], 4),
+        "best_epoch_at_last_ab": {
+            **s_best_ab,
+            "no_tri": nt_best_ab,
+            "gain": round(s_best_ab["mAP50-95"] - s_base["mAP50-95"], 5),
+            "mAP75_gain": round(s_best_ab["mAP75"] - s_base["mAP75"], 4),
         },
-        "zero_ir_at_best_ab": {**s_noir, "no_tri": nt_noir, "ir_gain": round(s_both["mAP50-95"] - s_noir["mAP50-95"], 5)},
+        "zero_ir_at_last_ab": {**s_noir, "no_tri": nt_noir, "ir_gain": round(s_both["mAP50-95"] - s_noir["mAP50-95"], 5)},
         "per_class_both": {c: round(m_both["per_class"].get(c, {"mAP50-95": 0.0})["mAP50-95"], 4) for c in CLASS_NAMES},
     }
     (fold_dir / "ablation_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -1396,9 +1451,9 @@ def train_one_fold(
     return report
 
 
-def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small") -> None:
+def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small", arch_ver: str = "v1") -> None:
     """Mandatory end-to-end verification: crop/mask geometry, hflip symmetry, loss edge cases, GPU VRAM, TTA, and zip export."""
-    print("=== [STAGE 0 DRY-RUN] End-to-end verification (geometry, edge cases, GPU bf16, TTA, zip) ===", flush=True)
+    print(f"=== [STAGE 0 DRY-RUN arch={arch_ver}] End-to-end verification (geometry, edge cases, GPU bf16, TTA, zip) ===", flush=True)
     t0 = monotonic()
 
     # 1. Exact fractional-center crop & hflip geometric alignment check (C1 verification)
@@ -1435,7 +1490,7 @@ def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small"
     assert float(max(kept_tiny[0, 2] - kept_tiny[0, 0], kept_tiny[0, 3] - kept_tiny[0, 1])) >= 12.0
 
     # 2. Model build, decoupled stem zero-init check, GPU bf16 train peak (img_batch=2 -> 152 crops), edge cases
-    model = CascadeROIVisualRefiner(backbone_name=backbone_name, pretrained=True, num_classes=12).cuda()
+    model = CascadeROIVisualRefiner(backbone_name=backbone_name, arch_ver=arch_ver, pretrained=True, num_classes=12).cuda()
     assert float(model.features[0][0].aux_conv.weight.detach().abs().max()) == 0.0, "IR+Mask aux_conv not zero-init!"
     assert float(model.box_head[-1].weight.detach().abs().max()) == 0.0, "box_head not zero-init!"
 
@@ -1486,6 +1541,7 @@ def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small"
         {
             "epoch": 1,
             "backbone": backbone_name,
+            "arch_ver": arch_ver,
             "top_k": 60,
             "prior_mean": torch.zeros(PRIOR_DIM),
             "prior_std": torch.ones(PRIOR_DIM),
@@ -1527,7 +1583,7 @@ def run_end_to_end_dry_run(run_root: Path, backbone_name: str = "convnext_small"
                 "gt_cls": gt_c,
             }
         )
-    ds_tr = ImageGroupedROIDataset(fake_recs, np.zeros(PRIOR_DIM, np.float32), np.ones(PRIOR_DIM, np.float32), top_k=60, train=True)
+    ds_tr = ImageGroupedROIDataset(fake_recs, np.zeros(PRIOR_DIM, np.float32), np.ones(PRIOR_DIM, np.float32), top_k=60, tight_gt_prob=0.25, train=True)
     ds_tr.set_epoch(1)
     item0 = ds_tr[0]
     for j in range(len(item0["prop_boxes"])):
@@ -1597,8 +1653,8 @@ def eval_cv5_and_export(
     pf_base = {k: eval_refiner_on_records(oof_props[k], zero_per_fold[k], alpha=0.0, beta=0.0)[1]["mAP50-95"] for k in range(5)}
     print(f"\n=== [CV5 OOF Baseline] {s_base} | no_tri={nt_base:.5f} | folds={pf_base} ===", flush=True)
 
-    # Outer-fold selection of (alpha, beta)
-    grid = [(a, b) for a in (0.0, 0.20, 0.35, 0.50, 0.65) for b in (0.0, 0.25, 0.50, 0.75, 1.0)]
+    # Outer-fold selection of (alpha, beta) over calibrated small-step range
+    grid = [(a, b) for a in (0.0, 0.05, 0.10, 0.15, 0.20) for b in (0.0, 0.05, 0.10, 0.15, 0.20, 0.30)]
     nested_ev_all = []
     pf_nested = {}
     chosen_ab = []
@@ -1649,7 +1705,12 @@ def eval_cv5_and_export(
     for k in range(5):
         ck = _load_ckpt_weights_fp32(run_root / f"weights/f{k}_{ckpt_kind}.pt")
         assert int(ck.get("top_k", top_k)) == top_k, f"Checkpoint top_k mismatch for fold {k}: {ck.get('top_k')} vs {top_k}"
-        model = CascadeROIVisualRefiner(backbone_name=ck.get("backbone", backbone_name), pretrained=False, num_classes=len(CLASS_NAMES)).cuda()
+        model = CascadeROIVisualRefiner(
+            backbone_name=ck.get("backbone", backbone_name),
+            arch_ver=ck.get("arch_ver", "v1"),
+            pretrained=False,
+            num_classes=len(CLASS_NAMES),
+        ).cuda()
         model.load_state_dict(ck["model_state_dict"], strict=True)
         outs_k = predict_records(
             model,
@@ -1703,6 +1764,8 @@ def main() -> None:
     ap.add_argument("--mode", choices=("build_proposals", "dry_run", "train", "eval_export"), required=True)
     ap.add_argument("--run-root", type=Path, default=ROOT / "runs/1217_roi_refiner_cxs")
     ap.add_argument("--backbone", choices=("convnext_small", "convnext_base"), default="convnext_small")
+    ap.add_argument("--arch", choices=("v1", "v2"), default="v1")
+    ap.add_argument("--tight-gt-prob", type=float, default=-1.0, help="Fraction of jittered GTs generated as tight IoU>=0.90 identity samples (default: 0.0 for v1, 0.25 for v2).")
     ap.add_argument("--ckpt-kind", choices=("last", "best"), default="last")
     ap.add_argument("--folds", nargs="+", type=int, default=[0])
     ap.add_argument("--epochs", type=int, default=12)
@@ -1726,8 +1789,9 @@ def main() -> None:
         cfg_dump = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
         (args.run_root / "resolved.yaml").write_text(yaml.safe_dump(cfg_dump, sort_keys=False), encoding="utf-8")
 
+    tight_p = args.tight_gt_prob if args.tight_gt_prob >= 0.0 else (0.25 if args.arch == "v2" else 0.0)
     if args.mode == "dry_run":
-        run_end_to_end_dry_run(args.run_root, backbone_name=args.backbone)
+        run_end_to_end_dry_run(args.run_root, backbone_name=args.backbone, arch_ver=args.arch)
         return
 
     need_test = args.mode in ("build_proposals", "eval_export")
@@ -1757,6 +1821,8 @@ def main() -> None:
                 oof_props=oof_props,
                 run_root=args.run_root,
                 backbone_name=args.backbone,
+                arch_ver=args.arch,
+                tight_gt_prob=tight_p,
                 epochs=args.epochs,
                 img_batch=args.img_batch,
                 grad_accum=args.grad_accum,
