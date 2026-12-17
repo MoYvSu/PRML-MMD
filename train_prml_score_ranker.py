@@ -805,6 +805,10 @@ def train_one_fold(
         )
         _, sv_20, nt_20 = eval_ranker_on_records(val_recs, val_outs_fast, alpha=0.20, mode="combo")
         _, sv_35, nt_35 = eval_ranker_on_records(val_recs, val_outs_fast, alpha=0.35, mode="combo")
+        _, sv_iou18, nt_iou18 = eval_ranker_on_records(val_recs, val_outs_fast, alpha=0.18, mode="iou")
+        all_gt_iou = np.concatenate([r["max_iou"][: len(ro["p_iou"])] for r, ro in zip(val_recs, val_outs_fast) if len(ro["p_iou"])])
+        all_p_iou = np.concatenate([ro["p_iou"] for ro in val_outs_fast if len(ro["p_iou"])])
+        corr_iou = float(np.corrcoef(all_gt_iou, all_p_iou)[0, 1]) if len(all_gt_iou) > 1 else 0.0
         dt = monotonic() - t0
         nb = max(1, n_batches)
 
@@ -819,6 +823,9 @@ def train_one_fold(
             "val_nt20": nt_20,
             "val_a35": sv_35,
             "val_nt35": nt_35,
+            "val_iou18": sv_iou18,
+            "val_nt_iou18": nt_iou18,
+            "corr_all_iou": round(corr_iou, 4),
             "sec": round(dt, 1),
         }
         history.append(rec_ep)
@@ -834,8 +841,8 @@ def train_one_fold(
         print(
             f"  [Rank F{fold}] Ep {ep:02d}/{epochs} | loss={rec_ep['loss_tot']:.4f} "
             f"(cls={rec_ep['loss_cls']:.3f} q10={rec_ep['loss_q10']:.3f} iou={rec_ep['loss_iou']:.3f} pair={rec_ep['loss_pair']:.3f}) | "
-            f"a=.20:{sv_20['mAP50-95']:.5f}(50={sv_20['mAP50']:.4f} 75={sv_20['mAP75']:.4f} nt={nt_20:.5f}) | "
-            f"a=.35:{sv_35['mAP50-95']:.5f}(75={sv_35['mAP75']:.4f}) | {dt:.1f}s{tag}",
+            f"iou.18:{sv_iou18['mAP50-95']:.5f}(d9={sv_iou18['dense9']:.5f} nt={nt_iou18:.5f} r={corr_iou:.4f}) | "
+            f"cmb.20:{sv_20['mAP50-95']:.5f}(nt={nt_20:.5f}) | {dt:.1f}s{tag}",
             flush=True,
         )
 
