@@ -13,7 +13,6 @@ Exports Test1000 results.zip in ~25s from cached Test1000 multi-view .pkl files 
 
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -83,7 +82,7 @@ def cluster_image_with_features(
         for vi, arr in enumerate(views):
             if len(arr) == 0:
                 continue
-            sub = arr[arr[:, 5].astype(int) == ci]
+            sub = arr[(arr[:, 5].astype(int) == ci) & (arr[:, 4] >= 0.005)]
             wv = float(weights[vi])
             for row in sub:
                 sc = float(row[4])
@@ -429,38 +428,39 @@ def main() -> None:
         with open(ROOT / cp, "rb") as f:
             oof_fams.append(pickle.load(f))
 
-    print(f"=== Building Multi-Family Cluster Features on 2,000 OOF Images (fams={n_fams}, hflip={args.use_hflip}, workers={args.workers}) ===", flush=True)
+    print(f"=== Building Multi-Family Cluster Features on 2,000 OOF Images (fams={n_fams}, hflip={args.use_hflip}) ===", flush=True)
     fold_items = {k: [] for k in range(5)}
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for k in range(5):
-            loc_per_fam = [make_family_local_views(fam[k], local_cfg, drop_local_cls=(8, 10)) for fam in oof_fams]
-            tasks = []
-            for idx, base_rec in enumerate(oof_fams[0][k]):
-                views, v_fids, v_hf, v_ws = [], [], [], []
-                for fi in range(n_fams):
-                    wf = float(args.family_weights[fi])
-                    views.append(loc_per_fam[fi][idx])
+    for k in range(5):
+        loc_per_fam = [make_family_local_views(fam[k], local_cfg, drop_local_cls=(8, 10)) for fam in oof_fams]
+        for idx, base_rec in enumerate(oof_fams[0][k]):
+            views, v_fids, v_hf, v_ws = [], [], [], []
+            for fi in range(n_fams):
+                wf = float(args.family_weights[fi])
+                views.append(loc_per_fam[fi][idx])
+                v_fids.append(fi)
+                v_hf.append(False)
+                v_ws.append(wf)
+                if args.use_hflip:
+                    views.append(oof_fams[fi][k][idx]["hflip_g"][:200])
                     v_fids.append(fi)
-                    v_hf.append(False)
-                    v_ws.append(wf)
-                    if args.use_hflip:
-                        views.append(oof_fams[fi][k][idx]["hflip_g"][:200])
-                        v_fids.append(fi)
-                        v_hf.append(True)
-                        v_ws.append(wf * args.hflip_ratio)
-                tasks.append((views, v_fids, v_hf, v_ws, n_fams, base_rec["hw"], base_rec["ext"] == ".jpg", args.wbf_iou, base_rec["gt"], base_rec["gt_cls"]))
-            for base_rec, (preds, feats, targets) in zip(oof_fams[0][k], pool.map(_cluster_worker, tasks, chunksize=16)):
-                fold_items[k].append(
-                    {
-                        "preds": preds,
-                        "feats": feats,
-                        "y": targets,
-                        "gt": base_rec["gt"],
-                        "gt_cls": base_rec["gt_cls"],
-                        "tiny": base_rec["tiny"],
-                        "sub": base_rec["sub"],
-                    }
-                )
+                    v_hf.append(True)
+                    v_ws.append(wf * args.hflip_ratio)
+            preds, feats = cluster_image_with_features(
+                views, v_fids, v_hf, v_ws, n_fams, base_rec["hw"], base_rec["ext"] == ".jpg", iou_thr=args.wbf_iou
+            )
+            targets = compute_coco_quality_targets(preds, base_rec["gt"], base_rec["gt_cls"])
+            fold_items[k].append(
+                {
+                    "preds": preds,
+                    "feats": feats,
+                    "y": targets,
+                    "gt": base_rec["gt"],
+                    "gt_cls": base_rec["gt_cls"],
+                    "tiny": base_rec["tiny"],
+                    "sub": base_rec["sub"],
+                }
+            )
+        print(f"  Clustered OOF fold {k}/4 ({monotonic()-t0:.1f}s)", flush=True)
 
     # Evaluate raw WBF baseline (alpha=0)
     base_all, pf_base = [], {}
@@ -551,35 +551,30 @@ def main() -> None:
     class_counts, high_conf_counts = Counter(), Counter()
     empties = at_cap = 0
 
-    test_tasks = []
-    for idx, p in enumerate(all_images):
-        rec0 = test_fams[0]["folds"][0][idx]
-        assert rec0["stem"] == p.stem
-        h, w = rec0["hw"]
-        views, v_fids, v_hf, v_ws = [], [], [], []
-        for fi in range(n_fams):
-            wf = float(args.family_weights[fi])
-            for k in range(5):
-                views.append(test_locs[fi][k][idx])
-                v_fids.append(fi)
-                v_hf.append(False)
-                v_ws.append(wf)
-                if args.use_hflip:
-                    views.append(test_fams[fi]["folds"][k][idx]["hflip_g"][:200])
-                    v_fids.append(fi)
-                    v_hf.append(True)
-                    v_ws.append(wf * args.hflip_ratio)
-        test_tasks.append((views, v_fids, v_hf, v_ws, n_fams, (h, w), rec0["ext"] == ".jpg", args.wbf_iou, None, None))
-
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        clustered_test = list(pool.map(_cluster_worker, test_tasks, chunksize=16))
-
     with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
         for idx, p in enumerate(all_images):
             name = f"{p.stem}.txt"
             rec0 = test_fams[0]["folds"][0][idx]
+            assert rec0["stem"] == p.stem
             h, w = rec0["hw"]
-            preds, feats, _ = clustered_test[idx]
+            views, v_fids, v_hf, v_ws = [], [], [], []
+            for fi in range(n_fams):
+                wf = float(args.family_weights[fi])
+                for k in range(5):
+                    views.append(test_locs[fi][k][idx])
+                    v_fids.append(fi)
+                    v_hf.append(False)
+                    v_ws.append(wf)
+                    if args.use_hflip:
+                        views.append(test_fams[fi]["folds"][k][idx]["hflip_g"][:200])
+                        v_fids.append(fi)
+                        v_hf.append(True)
+                        v_ws.append(wf * args.hflip_ratio)
+            preds, feats = cluster_image_with_features(
+                views, v_fids, v_hf, v_ws, n_fams, (h, w), rec0["ext"] == ".jpg", iou_thr=args.wbf_iou
+            )
+            if (idx + 1) % 250 == 0:
+                print(f"  Exported Test1000 {idx+1}/1000 ({monotonic()-t0:.1f}s)", flush=True)
             if best_alpha > 0.0 and len(preds):
                 with torch.no_grad():
                     fold_probs = []
