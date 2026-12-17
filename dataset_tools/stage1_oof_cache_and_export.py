@@ -48,13 +48,34 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def local_cfg_geometry(local_cfg: dict) -> list:
+    return [
+        int(local_cfg["grid"]),
+        float(local_cfg["fw"]),
+        float(local_cfg["fh"]),
+        float(local_cfg["params"]["small_area"]),
+    ]
+
+
+LEGACY_DEFAULT_LOCAL_GEOM = [3, 0.42, 0.45, 0.008]
+
+
 def wbf_weighted(
     preds_per_view: list[np.ndarray],
     weights: list[float] | None = None,
     iou_thr: float = 0.60,
     max_det: int = 200,
+    score_mode: str = "total",
 ) -> np.ndarray:
-    """Flat class-wise Weighted Boxes Fusion across N views/models (at most 1 box per view per cluster)."""
+    """Flat class-wise Weighted Boxes Fusion across N views/models (at most 1 box per view per cluster).
+
+    score_mode:
+      - "total": sum(w_i * s_i) / sum(all w_i)  (default; penalizes missing views)
+      - "matched": sum(w_i * s_i) / sum(matched w_i)  (weighted mean score among matched views; no fold-dilution)
+      - "max": max(s_i) among matched views
+    """
+    if score_mode not in ("total", "matched", "max"):
+        raise ValueError(f"Unsupported wbf_weighted score_mode={score_mode!r}")
     n_views = len(preds_per_view)
     ws = [1.0] * n_views if weights is None else [float(w) for w in weights]
     w_sum = sum(ws)
@@ -67,12 +88,13 @@ def wbf_weighted(
             w_m = ws[mi]
             sub = arr[arr[:, 5] == ci]
             for row in sub:
-                all_b.append((float(row[4]) * w_m, float(row[0]), float(row[1]), float(row[2]), float(row[3]), mi))
+                raw_s = float(row[4])
+                all_b.append((raw_s * w_m, raw_s, w_m, float(row[0]), float(row[1]), float(row[2]), float(row[3]), mi))
         if not all_b:
             continue
         all_b.sort(key=lambda x: -x[0])
         clusters: list[dict] = []
-        for wsc, x1, y1, x2, y2, mi in all_b:
+        for wsc, raw_s, w_m, x1, y1, x2, y2, mi in all_b:
             box = np.array([x1, y1, x2, y2], dtype=np.float32)
             best_ci = -1
             best_iou = iou_thr
@@ -87,13 +109,31 @@ def wbf_weighted(
                 cl = clusters[best_ci]
                 cl["models"].add(mi)
                 cl["sum_w"] += wsc
+                cl["sum_w_matched"] += w_m
+                if raw_s > cl["max_sc"]:
+                    cl["max_sc"] = raw_s
                 cl["sum_wb"] += wsc * box
                 cl["wbox"] = cl["sum_wb"] / max(1e-8, cl["sum_w"])
             else:
-                clusters.append({"models": {mi}, "sum_w": wsc, "sum_wb": wsc * box, "wbox": box.copy()})
+                clusters.append(
+                    {
+                        "models": {mi},
+                        "sum_w": wsc,
+                        "sum_w_matched": w_m,
+                        "max_sc": raw_s,
+                        "sum_wb": wsc * box,
+                        "wbox": box.copy(),
+                    }
+                )
         for cl in clusters:
             wb = cl["wbox"]
-            out_rows.append([float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3]), float(cl["sum_w"] / w_sum), float(ci)])
+            if score_mode == "total":
+                sc = cl["sum_w"] / w_sum
+            elif score_mode == "matched":
+                sc = cl["sum_w"] / max(1e-8, cl["sum_w_matched"])
+            else:
+                sc = cl["max_sc"]
+            out_rows.append([float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3]), float(sc), float(ci)])
     if not out_rows:
         return np.zeros((0, 6), dtype=np.float32)
     arr = np.asarray(out_rows, dtype=np.float32)
@@ -392,11 +432,34 @@ def main() -> None:
 
     cv2.setNumThreads(1)
     torch.set_num_threads(4)
-    local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+    local_cfg_path = ROOT / "config/infer/local_g3_42x45.json"
+    local_cfg_raw = local_cfg_path.read_text(encoding="utf-8")
+    local_cfg = json.loads(local_cfg_raw)
+    local_cfg_sha = hashlib.sha256(local_cfg_raw.encode("utf-8")).hexdigest()
+    local_geom = local_cfg_geometry(local_cfg)
     split_dir = ROOT / "data/splits/kfold5_stratified_s20261210"
     ckpts = [ROOT / f"runs/1211_rgbir_cv5_f{k}/weights/swa.pt" for k in range(5)]
+    ckpt_hashes = {str(k): sha256_file(cp) for k, cp in enumerate(ckpts) if cp.is_file()}
+    meta_path = args.cache_path.with_suffix(".meta.json")
 
+    cache_valid = False
     if args.cache_path.is_file():
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cache_valid = (
+                meta.get("local_geom") == local_geom
+                and meta.get("img_hw") == [704, 1280]
+                and (not ckpt_hashes or meta.get("ckpt_hashes") == ckpt_hashes)
+            )
+            if not cache_valid:
+                print(f"[CACHE INVALIDATED] Metadata mismatch in {meta_path}; rebuilding {args.cache_path}", flush=True)
+        elif local_geom == LEGACY_DEFAULT_LOCAL_GEOM:
+            cache_valid = True
+            print(f"[CACHE WARN] Legacy OOF cache without .meta.json (accepted for default local_geom): {args.cache_path}", flush=True)
+        else:
+            print(f"[CACHE INVALIDATED] Legacy OOF cache cannot be reused with non-default local_geom={local_geom}", flush=True)
+
+    if cache_valid:
         print(f"Loading existing OOF cache: {args.cache_path}", flush=True)
         with open(args.cache_path, "rb") as f:
             fold_caches = pickle.load(f)
@@ -407,8 +470,24 @@ def main() -> None:
             val_paths = [Path(ln.strip()) for ln in (split_dir / f"fold_{k}/val.txt").read_text().splitlines() if ln.strip()]
             fold_caches[k] = infer_fold_views(ckpts[k], val_paths, local_cfg, img_hw=(704, 1280), batch_size=args.batch, cand_k=200, with_gt=True)
         args.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.cache_path, "wb") as f:
+        tmp = args.cache_path.with_suffix(".pkl.tmp")
+        with open(tmp, "wb") as f:
             pickle.dump(fold_caches, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(args.cache_path)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "schema": 2,
+                    "local_cfg_sha256": local_cfg_sha,
+                    "local_geom": local_geom,
+                    "img_hw": [704, 1280],
+                    "ckpt_hashes": ckpt_hashes,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         print(f"Saved OOF cache -> {args.cache_path} ({args.cache_path.stat().st_size / 1e6:.1f} MB)", flush=True)
 
     print("\n=== [STAGE 1.2] Strict Nested 5-Fold (>=4/5 Folds Positive) OOF Audit ===", flush=True)

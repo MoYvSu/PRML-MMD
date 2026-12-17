@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 from multimodal_config import ROOT
-from dataset_tools.stage1_oof_cache_and_export import flip_boxes_x
+from dataset_tools.stage1_oof_cache_and_export import LEGACY_DEFAULT_LOCAL_GEOM, flip_boxes_x, local_cfg_geometry
 from prml.multimodal_dfine import build_multimodal_dfine, read_three_modal_arrays
 from train_prml_deimv2_rgbir import DEFAULT_DEIMV2_WEIGHTS, build_multimodal_deimv2
 from train_prml_dfine_3modal import (
@@ -137,17 +137,32 @@ def infer_test_views_fast(
     return out_recs
 
 
-def cache_one_family(prefix: str, kind: str, all_images: list[Path], local_cfg: dict, batch_size: int) -> Path:
+def cache_one_family(
+    prefix: str,
+    kind: str,
+    all_images: list[Path],
+    local_cfg: dict,
+    local_cfg_sha: str,
+    batch_size: int,
+) -> Path:
     cache_path = ROOT / f"runs/{prefix}_oof/test1000_views_swa_k200.pkl"
     ckpts = [ROOT / f"runs/{prefix}_f{k}/weights/swa.pt" for k in range(5)]
     hashes = {str(cp): sha256_file(cp) for cp in ckpts}
+    local_geom = local_cfg_geometry(local_cfg)
+    stems_sha = hashlib.sha256("\n".join(p.stem for p in all_images).encode("utf-8")).hexdigest()
 
     if cache_path.is_file():
         try:
             with open(cache_path, "rb") as f:
                 old = pickle.load(f)
-            if old.get("ckpt_hashes") == hashes and len(old.get("folds", {})) == 5:
-                print(f"[SKIP] Valid Test1000 view cache already exists: {cache_path}", flush=True)
+            geom_ok = (
+                old.get("local_geom") == local_geom and old.get("img_hw") == [704, 1280] and old.get("stems_sha256") == stems_sha
+                if "local_geom" in old
+                else (local_geom == LEGACY_DEFAULT_LOCAL_GEOM)
+            )
+            if old.get("ckpt_hashes") == hashes and len(old.get("folds", {})) == 5 and geom_ok:
+                tag = "" if "local_geom" in old else " [legacy schema-1, default local_geom]"
+                print(f"[SKIP] Valid Test1000 view cache already exists{tag}: {cache_path}", flush=True)
                 return cache_path
         except Exception:
             pass
@@ -174,7 +189,21 @@ def cache_one_family(prefix: str, kind: str, all_images: list[Path], local_cfg: 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache_path.with_suffix(".pkl.tmp")
     with open(tmp, "wb") as f:
-        pickle.dump({"prefix": prefix, "kind": kind, "ckpt_hashes": hashes, "folds": folds}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump(
+            {
+                "schema": 2,
+                "prefix": prefix,
+                "kind": kind,
+                "ckpt_hashes": hashes,
+                "local_cfg_sha256": local_cfg_sha,
+                "local_geom": local_geom,
+                "img_hw": [704, 1280],
+                "stems_sha256": stems_sha,
+                "folds": folds,
+            },
+            f,
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
     tmp.replace(cache_path)
     print(f"Saved Test1000 multi-view cache -> {cache_path} ({cache_path.stat().st_size / 1e6:.1f} MB)", flush=True)
     return cache_path
@@ -193,13 +222,15 @@ def main() -> None:
 
     cv2.setNumThreads(1)
     torch.set_num_threads(4)
-    local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+    local_cfg_raw = (ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8")
+    local_cfg = json.loads(local_cfg_raw)
+    local_cfg_sha = hashlib.sha256(local_cfg_raw.encode("utf-8")).hexdigest()
     all_images = sorted(p for p in DEFAULT_TEST_DIR.iterdir() if p.suffix.lower() in (".jpg", ".png"))
     assert len(all_images) == 1000
 
     for spec in args.families:
         prefix, kind = spec.split(":", 1)
-        cache_one_family(prefix, kind, all_images, local_cfg, batch_size=args.batch)
+        cache_one_family(prefix, kind, all_images, local_cfg, local_cfg_sha, batch_size=args.batch)
 
 
 if __name__ == "__main__":

@@ -18,8 +18,10 @@ import torch
 from multimodal_config import ROOT
 from dataset_tools.stage1_oof_cache_and_export import (
     DENSE9,
+    LEGACY_DEFAULT_LOCAL_GEOM,
     RARE3,
     infer_fold_views,
+    local_cfg_geometry,
     summarize,
     wbf_weighted,
 )
@@ -125,22 +127,52 @@ def infer_deimv2_test_local(
 
 
 def ensure_oof_cache(prefix: str, cache_path: Path, local_cfg: dict, is_deimv2: bool, batch_size: int = 6) -> dict:
+    local_geom = local_cfg_geometry(local_cfg)
+    ckpts = [ROOT / f"runs/{prefix}_f{k}/weights/swa.pt" for k in range(5)]
+    cur_hashes = {str(k): sha256_file(cp) for k, cp in enumerate(ckpts) if cp.is_file()}
+    meta_path = cache_path.with_suffix(".meta.json")
     if cache_path.is_file():
-        print(f"Loaded OOF cache: {cache_path}", flush=True)
-        with open(cache_path, "rb") as f:
-            return pickle.load(f)
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("local_geom") == local_geom and meta.get("img_hw") == [704, 1280] and (not cur_hashes or meta.get("ckpt_hashes") == cur_hashes):
+                print(f"Loaded OOF cache (verified schema-2): {cache_path}", flush=True)
+                with open(cache_path, "rb") as f:
+                    return pickle.load(f)
+            print(f"[CACHE INVALIDATED] Metadata mismatch in {meta_path}; rebuilding {cache_path}", flush=True)
+        elif local_geom == LEGACY_DEFAULT_LOCAL_GEOM:
+            print(f"Loaded OOF cache (legacy schema-1, default local_geom): {cache_path}", flush=True)
+            with open(cache_path, "rb") as f:
+                return pickle.load(f)
+        else:
+            print(f"[CACHE INVALIDATED] Legacy OOF cache incompatible with local_geom={local_geom}", flush=True)
     split_dir = ROOT / "data/splits/kfold5_stratified_s20261210"
     caches = {}
     for k in range(5):
-        ckpt = ROOT / f"runs/{prefix}_f{k}/weights/swa.pt"
+        ckpt = ckpts[k]
         val_paths = [Path(ln.strip()) for ln in (split_dir / f"fold_{k}/val.txt").read_text().splitlines() if ln.strip()]
         if is_deimv2:
             caches[k] = infer_deimv2_views(ckpt, val_paths, local_cfg, img_hw=(704, 1280), batch_size=batch_size, cand_k=200)
         else:
             caches[k] = infer_fold_views(ckpt, val_paths, local_cfg, img_hw=(704, 1280), batch_size=batch_size, cand_k=200, with_gt=True)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(cache_path, "wb") as f:
+    tmp = cache_path.with_suffix(".pkl.tmp")
+    with open(tmp, "wb") as f:
         pickle.dump(caches, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(cache_path)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "prefix": prefix,
+                "local_geom": local_geom,
+                "img_hw": [704, 1280],
+                "ckpt_hashes": cur_hashes,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     print(f"Saved OOF cache -> {cache_path} ({cache_path.stat().st_size / 1e6:.1f} MB)", flush=True)
     return caches
 
@@ -173,7 +205,7 @@ def eval_3fam_oof(c_coco: dict, l_coco: dict, l_o365: dict, l_deim: dict, weight
                 views.append(l_o365[k][idx]); ws.append(w2)
             if w3 > 0:
                 views.append(l_deim[k][idx]); ws.append(w3)
-            pr = views[0][:100] if len(views) == 1 else wbf_weighted(views, weights=ws, iou_thr=wbf_iou, max_det=200)
+            pr = views[0][:200] if len(views) == 1 else wbf_weighted(views, weights=ws, iou_thr=wbf_iou, max_det=200)
             pr = apply_export_postproc(pr, min_side=12.0, nms_iou=0.85, max_det=100)
             f_recs.append({"gt": r["gt"], "gt_cls": r["gt_cls"], "tiny": r["tiny"], "pred": pr, "sub": r["sub"]})
         m = compute_metrics(f_recs)

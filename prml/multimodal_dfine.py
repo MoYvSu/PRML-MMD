@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from transformers import DFineForObjectDetection
+from transformers import AutoConfig, DFineForObjectDetection
 
 
 MAX_DEPTH_MM = 20_000.0
@@ -852,6 +852,8 @@ class DualRGBIRBackbone(nn.Module):
         return (r2, r3, r4), (i2, i3, i4)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
+        # D-FINE/HGNetv2 preprocessor_config.json uses do_normalize=false (raw [0,1] inputs);
+        # DEIMv2 and LW-DETR use do_normalize=true and normalize inside their own wrappers.
         rgb, ir = pixel_values[:, 0:3], pixel_values[:, 3:6]
         if self.safe_ir_mask:
             # Whole-image modality-drop check + geometric left/right pure-black border mask (preserves cold thermal sky)
@@ -871,7 +873,7 @@ class DualRGBIRBackbone(nn.Module):
             rgb_feats = self._forward_hg(self.rgb_encoder, rgb)
             ir_feats = self._forward_hg(self.ir_encoder, ir)
         out = []
-        for f_rgb, f_ir, fuse in zip(rgb_feats, ir_feats, self.fusions):
+        for f_rgb, f_ir, fuse in zip(rgb_feats, ir_feats, self.fusions, strict=True):
             fused = fuse(f_rgb, f_ir, rgb_valid, ir_valid)
             mask = nn.functional.interpolate(pixel_mask[None].float(), size=fused.shape[-2:]).to(torch.bool)[0]
             out.append((fused, mask))
@@ -891,16 +893,18 @@ def build_multimodal_dfine(
     """Load pretrained D-FINE-XLarge and wrap its backbone for multi-modal input."""
     if arch not in ("zeroconv", "midfusion", "midfusion_clean", "midfusion_ms", "midfusion_rec", "midfusion_rec_v2", "rgbir_dual", "rgbir_dual_v2", "rgbir_cross_v3"):
         raise ValueError(f"Unknown arch: {arch}")
+    cfg = AutoConfig.from_pretrained(str(weights_dir), local_files_only=True)
+    cfg.num_labels = num_labels
+    cfg.eval_size = None
+    cfg.anchor_image_size = None
+    cfg.use_kernels = False
     model = DFineForObjectDetection.from_pretrained(
         str(weights_dir),
-        num_labels=num_labels,
+        config=cfg,
         ignore_mismatched_sizes=True,
         local_files_only=True,
         use_kernels=False,
     )
-    model.config.eval_size = None
-    model.config.anchor_image_size = None
-    model.config.use_kernels = False
 
     if warm_map is not None:
         from safetensors.torch import load_file

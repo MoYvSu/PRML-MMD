@@ -383,11 +383,22 @@ def train(args) -> None:
                 f"R={a['recall@0.25']:.3f} tiny={a['tiny_matched']} | auxE={energies} | {dt:.1f}s{marker}",
                 flush=True,
             )
+        else:
+            dt = monotonic() - t0
+            energies = model.model.conv_encoder.injection_energies()
+            print(f"Ep {epoch:02d}/{args.epochs} (full_data) | loss={avg_loss:.3f} gn={avg_gn:.1f} | auxE={energies} | {dt:.1f}s", flush=True)
+            last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+            tmp_last = run_dir / "weights/last.pt.tmp"
+            torch.save({"epoch": epoch, "arch": "deimv2_rgbir_dual", "model_state_dict": last_bf16}, tmp_last)
+            tmp_last.replace(run_dir / "weights/last.pt")
 
+    last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+    tmp_last = run_dir / "weights/last.pt.tmp"
     torch.save(
-        {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "model_state_dict": ema.ema.state_dict()},
-        run_dir / "weights/last.pt",
+        {"epoch": args.epochs, "arch": "deimv2_rgbir_dual", "model_state_dict": last_bf16},
+        tmp_last,
     )
+    tmp_last.replace(run_dir / "weights/last.pt")
 
     if swa_states:
         swa_sd = average_state_dicts(swa_states)

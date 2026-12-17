@@ -1047,7 +1047,7 @@ def _read_list(path: Path) -> list[Path]:
 
 def build_train_items(args) -> list[tuple[Path, Path | None]]:
     base_paths = _read_list(args.train_list)
-    if args.full_data:
+    if args.full_data and args.val_list is not None:
         base_paths = list(dict.fromkeys(base_paths + _read_list(args.val_list)))
     items: list[tuple[Path, Path | None]] = []
     jpg_extra = max(0, int(round(args.jpg_weight)) - 1)
@@ -1352,8 +1352,10 @@ def train(args) -> None:
             with open(csv_path, "a", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow([epoch, round(avg_loss, 4), round(avg_gnorm, 2), "", "", "", "", "", "", "", energies[0], energies[1], energies[2], round(dt, 1)])
             print(f"Ep {epoch:02d}/{args.epochs} | loss={avg_loss:.3f} gn={avg_gnorm:.1f} | auxE={energies}{bw_str} | {dt:.1f}s", flush=True)
-            if epoch == args.epochs:
-                torch.save({"epoch": epoch, "arch": args.arch, "model_state_dict": ema.ema.state_dict()}, run_dir / "weights/last.pt")
+            last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+            tmp_last = run_dir / "weights/last.pt.tmp"
+            torch.save({"epoch": epoch, "arch": args.arch, "model_state_dict": last_bf16}, tmp_last)
+            tmp_last.replace(run_dir / "weights/last.pt")
         else:
             ev = evaluate(ema.ema, val_loader, max_det=args.max_det)
             energies = ema.ema.model.backbone.injection_energies()

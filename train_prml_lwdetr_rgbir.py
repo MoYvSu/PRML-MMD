@@ -116,6 +116,7 @@ def build_multimodal_lwdetr(
     cfg = AutoConfig.from_pretrained(str(weights_dir), local_files_only=True)
     id2 = getattr(cfg, "id2label", {}) or {}
     cfg.num_labels = num_labels
+    cfg.use_kernels = False
     model = AutoModelForObjectDetection.from_pretrained(
         str(weights_dir),
         config=cfg,
@@ -132,11 +133,13 @@ def build_multimodal_lwdetr(
             for k, vs in warm_map.items():
                 print(f"  cls {k:2d} ({CLASS_NAMES[k]:11s}) <- {[(v, id2.get(v, id2.get(str(v), '?'))) for v in vs]}", flush=True)
         ckpt = load_file(str(weights_dir / "model.safetensors"))
-        src_num_classes = 366
+        src_num_classes = None
         for k, v in ckpt.items():
-            if k.endswith("class_embed.bias") and v.ndim == 1:
+            if (k.endswith("class_embed.bias") or "score_head" in k or "class_embed" in k) and v.ndim == 1 and int(v.shape[0]) in (365, 366, 80):
                 src_num_classes = int(v.shape[0])
                 break
+        if src_num_classes is None:
+            src_num_classes = len(id2) or 366
         prior_bias = -math.log((1.0 - 0.01) / 0.01)
         msd = model.state_dict()
         copied = 0
@@ -153,6 +156,7 @@ def build_multimodal_lwdetr(
                     for dst_c, src_cs in warm_map.items():
                         tensor[dst_c].copy_(src[src_cs].mean(dim=0))
                 copied += 1
+        assert copied >= 2, f"LW-DETR warm-start failed: copied={copied} tensors (src_num_classes={src_num_classes})"
         print(f"Warm-started {copied} LW-DETR head tensors from {src_num_classes}-class Objects365 (12/12 classes).", flush=True)
 
     d_mod = int(getattr(cfg, "d_model", 384))
@@ -435,13 +439,23 @@ def train(args) -> None:
                 f"R={a['recall@0.25']:.3f} tiny={a['tiny_matched']} | auxE={energies} | {dt:.1f}s{marker}",
                 flush=True,
             )
+        else:
+            dt = monotonic() - t0
+            energies = model.model.backbone.injection_energies()
+            print(f"Ep {epoch:02d}/{args.epochs} (full_data) | loss={avg_loss:.3f} gn={avg_gn:.1f} | auxE={energies} | {dt:.1f}s", flush=True)
+            last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+            tmp_last = run_dir / "weights/last.pt.tmp"
+            torch.save({"epoch": epoch, "arch": "lwdetr_rgbir_dual", "model_state_dict": last_bf16}, tmp_last)
+            tmp_last.replace(run_dir / "weights/last.pt")
 
     if args.full_data or not swa_states:
         last_bf16 = {k: (v.detach().to(torch.bfloat16).cpu() if v.is_floating_point() else v.detach().cpu()) for k, v in ema.ema.state_dict().items()}
+        tmp_last = run_dir / "weights/last.pt.tmp"
         torch.save(
             {"epoch": args.epochs, "arch": "lwdetr_rgbir_dual", "model_state_dict": last_bf16},
-            run_dir / "weights/last.pt",
+            tmp_last,
         )
+        tmp_last.replace(run_dir / "weights/last.pt")
 
     if swa_states:
         swa_sd = average_state_dicts(swa_states)

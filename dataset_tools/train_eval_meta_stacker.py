@@ -25,7 +25,15 @@ import torch
 import torch.nn as nn
 
 from multimodal_config import ROOT
-from dataset_tools.stage1_oof_cache_and_export import DENSE9, RARE3, summarize, wbf_weighted
+from dataset_tools.stage1_oof_cache_and_export import (
+    DENSE9,
+    LEGACY_DEFAULT_LOCAL_GEOM,
+    RARE3,
+    local_cfg_geometry,
+    sha256_file,
+    summarize,
+    wbf_weighted,
+)
 from train_prml_dfine_3modal import (
     CLASS_NAMES,
     DEFAULT_TEST_DIR,
@@ -418,6 +426,7 @@ def main() -> None:
     ap.add_argument("--use-hflip", action="store_true")
     ap.add_argument("--hflip-ratio", type=float, default=0.85)
     ap.add_argument("--wbf-iou", type=float, default=0.65)
+    ap.add_argument("--collapse-score-mode", choices=("matched", "max", "total"), default="matched")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--export-dir", type=Path, default=None)
@@ -426,12 +435,22 @@ def main() -> None:
     t0 = monotonic()
     device = torch.device(args.device)
     local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+    local_geom = local_cfg_geometry(local_cfg)
     n_fams = len(args.oof_caches)
     assert len(args.family_weights) == n_fams
+    if args.export_dir is not None:
+        assert len(args.test_caches) == n_fams, f"test_caches len {len(args.test_caches)} != oof_caches len {n_fams}"
 
     oof_fams = []
     for cp in args.oof_caches:
-        with open(ROOT / cp, "rb") as f:
+        p_abs = ROOT / cp
+        meta_path = p_abs.with_suffix(".meta.json")
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            assert meta.get("local_geom") == local_geom and meta.get("img_hw") == [704, 1280], f"OOF cache geom mismatch: {meta_path}"
+        elif local_geom != LEGACY_DEFAULT_LOCAL_GEOM:
+            raise ValueError(f"Legacy OOF cache {p_abs} incompatible with non-default local_geom={local_geom}")
+        with open(p_abs, "rb") as f:
             oof_fams.append(pickle.load(f))
     for k in range(5):
         stems0 = [r["stem"] for r in oof_fams[0][k]]
@@ -534,15 +553,31 @@ def main() -> None:
 
     # Export Test1000 results.zip using cached multi-view Test1000 .pkl files (~25s!)
     test_fams = []
-    for cp in args.test_caches:
+    for fi, cp in enumerate(args.test_caches):
         p_abs = ROOT / cp
         if not p_abs.is_file():
             print(f"[SKIP EXPORT] Missing Test1000 view cache: {p_abs}", flush=True)
             return
         with open(p_abs, "rb") as f:
-            test_fams.append(pickle.load(f))
+            tf = pickle.load(f)
+        if "local_geom" in tf:
+            assert tf["local_geom"] == local_geom and tf.get("img_hw") == [704, 1280], f"Test1000 cache geom mismatch: {p_abs}"
+        elif local_geom != LEGACY_DEFAULT_LOCAL_GEOM:
+            raise ValueError(f"Legacy Test1000 cache {p_abs} incompatible with non-default local_geom={local_geom}")
+        prefix = tf.get("prefix", "?")
+        if isinstance(tf.get("ckpt_hashes"), dict):
+            for ck_str, saved_sha in tf["ckpt_hashes"].items():
+                ck_p = Path(ck_str)
+                if ck_p.is_file():
+                    cur_sha = sha256_file(ck_p)
+                    assert cur_sha == saved_sha, f"Test1000 cache ckpt hash mismatch for {ck_p}"
+        print(f"  [Pairing fam {fi}] OOF={args.oof_caches[fi]} <-> Test1000={cp} (prefix={prefix})", flush=True)
+        test_fams.append(tf)
 
-    print(f"\n=== Fast Exporting Test1000 -> {args.export_dir} (alpha={best_alpha:.2f}, hflip={args.use_hflip}) ===", flush=True)
+    print(
+        f"\n=== Fast Exporting Test1000 -> {args.export_dir} (alpha={best_alpha:.2f}, hflip={args.use_hflip}, collapse={args.collapse_score_mode}) ===",
+        flush=True,
+    )
     args.export_dir.mkdir(parents=True, exist_ok=True)
     all_images = sorted(p for p in DEFAULT_TEST_DIR.iterdir() if p.suffix.lower() in (".jpg", ".png"))
     expected = {f"{p.stem}.txt" for p in all_images}
@@ -555,6 +590,9 @@ def main() -> None:
             f_dict[k] = make_family_local_views(test_fams[fi]["folds"][k], local_cfg, drop_local_cls=(8, 10))
         test_locs.append(f_dict)
 
+    oof_feats_all = np.concatenate([it["feats"] for k in range(5) for it in fold_items[k] if len(it["feats"])], axis=0)
+    test_feats_list = []
+
     staged = args.export_dir / "results.zip.tmp"
     dest = args.export_dir / "results.zip"
     written = set()
@@ -566,22 +604,27 @@ def main() -> None:
             name = f"{p.stem}.txt"
             rec0 = test_fams[0]["folds"][0][idx]
             assert rec0["stem"] == p.stem
-            for fi in range(1, n_fams):
-                assert test_fams[fi]["folds"][0][idx]["stem"] == p.stem, f"Test1000 stem mismatch for family {fi}"
+            for fi in range(n_fams):
+                for k in range(5):
+                    assert test_fams[fi]["folds"][k][idx]["stem"] == p.stem, f"Test1000 stem mismatch fam={fi} fold={k}"
             h, w = rec0["hw"]
-            # Collapse 5 folds within each family into 1 family-level view so Test1000 matches OOF view-count/weight semantics 1:1
+            # Collapse 5 folds within each family using score_mode='matched' so Test1000 preserves OOF single-model score scale
             views, v_fids, v_hf, v_ws = [], [], [], []
             for fi in range(n_fams):
                 wf = float(args.family_weights[fi])
                 fam_orig_5 = [test_locs[fi][k][idx] for k in range(5)]
-                fam_orig_agg = wbf_weighted(fam_orig_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200)
+                fam_orig_agg = wbf_weighted(
+                    fam_orig_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200, score_mode=args.collapse_score_mode
+                )
                 views.append(fam_orig_agg)
                 v_fids.append(fi)
                 v_hf.append(False)
                 v_ws.append(wf)
                 if args.use_hflip:
                     fam_hf_5 = [test_fams[fi]["folds"][k][idx]["hflip_g"][:200] for k in range(5)]
-                    fam_hf_agg = wbf_weighted(fam_hf_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200)
+                    fam_hf_agg = wbf_weighted(
+                        fam_hf_5, weights=[1.0] * 5, iou_thr=args.wbf_iou, max_det=200, score_mode=args.collapse_score_mode
+                    )
                     views.append(fam_hf_agg)
                     v_fids.append(fi)
                     v_hf.append(True)
@@ -589,6 +632,8 @@ def main() -> None:
             preds, feats = cluster_image_with_features(
                 views, v_fids, v_hf, v_ws, n_fams, (h, w), rec0["ext"] == ".jpg", iou_thr=args.wbf_iou
             )
+            if len(feats):
+                test_feats_list.append(feats)
             if (idx + 1) % 250 == 0:
                 print(f"  Exported Test1000 {idx+1}/1000 ({monotonic()-t0:.1f}s)", flush=True)
             if best_alpha > 0.0 and len(preds):
@@ -628,13 +673,31 @@ def main() -> None:
     with ZipFile(staged) as archive:
         assert set(archive.namelist()) == expected and len(archive.namelist()) == 1000 and archive.testzip() is None
     staged.replace(dest)
+
+    # Feature distribution alignment gate (OOF vs Test1000)
+    dist_check = {}
+    if test_feats_list:
+        test_feats_all = np.concatenate(test_feats_list, axis=0)
+        for col, cname in ((0, "base_logit"), (1, "base_score"), (2, "max_sc"), (3, "std_sc"), (4, "view_ratio")):
+            oq = [round(float(v), 4) for v in np.percentile(oof_feats_all[:, col], [25, 50, 75])]
+            tq = [round(float(v), 4) for v in np.percentile(test_feats_all[:, col], [25, 50, 75])]
+            dist_check[cname] = {"oof_p25_50_75": oq, "test_p25_50_75": tq, "p50_diff": round(tq[1] - oq[1], 4)}
+        print(f"  [Distribution Check OOF vs Test1000] {json.dumps(dist_check)}", flush=True)
+        if abs(dist_check["base_logit"]["p50_diff"]) > 0.5:
+            print(
+                f"  [WARN] Significant OOF vs Test base_logit median shift: {dist_check['base_logit']['p50_diff']:+.4f} (> 0.5)!",
+                flush=True,
+            )
+
     h_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
     rep = {
         "candidate": args.export_dir.name,
         "use_hflip": args.use_hflip,
+        "collapse_score_mode": args.collapse_score_mode,
         "meta_alpha": best_alpha,
         "oof_summary": best_meta_s,
         "oof_no_tricycle": best_notri,
+        "feature_dist_check": dist_check,
         "files": len(written),
         "empty_files": empties,
         "images_at_box_cap": at_cap,

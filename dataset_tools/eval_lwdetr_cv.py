@@ -4,6 +4,7 @@ and cache its OOF views (oof_cache_swa_k200.pkl) seamlessly for Meta-Stacker / 4
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import pickle
@@ -15,7 +16,7 @@ import numpy as np
 import torch
 
 from multimodal_config import ROOT
-from dataset_tools.stage1_oof_cache_and_export import flip_boxes_x, summarize, wbf_weighted
+from dataset_tools.stage1_oof_cache_and_export import flip_boxes_x, local_cfg_geometry, sha256_file, summarize, wbf_weighted
 from prml.multimodal_dfine import read_three_modal_arrays
 from train_prml_dfine_3modal import (
     CLASS_NAMES,
@@ -133,7 +134,10 @@ def main() -> None:
 
     cv2.setNumThreads(1)
     torch.set_num_threads(4)
-    local_cfg = json.loads((ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8"))
+    local_cfg_raw = (ROOT / "config/infer/local_g3_42x45.json").read_text(encoding="utf-8")
+    local_cfg = json.loads(local_cfg_raw)
+    local_cfg_sha = hashlib.sha256(local_cfg_raw.encode("utf-8")).hexdigest()
+    local_geom = local_cfg_geometry(local_cfg)
     g = int(local_cfg["grid"])
     p_rules = local_cfg["params"]
     split_dir = ROOT / "data/splits/kfold5_stratified_s20261210"
@@ -152,18 +156,58 @@ def main() -> None:
         ]
 
     folds = [0] if args.mode == "fold0_gate" else [0, 1, 2, 3, 4]
-    cache_path = ROOT / f"runs/{args.prefix}_oof/oof_cache_swa_k200.pkl"
-    c_lw = {}
-    if cache_path.is_file():
-        with open(cache_path, "rb") as f:
-            c_lw = pickle.load(f)
+    cache_name = "oof_cache_f0_swa_k200.pkl" if args.mode == "fold0_gate" else "oof_cache_swa_k200.pkl"
+    cache_path = ROOT / f"runs/{args.prefix}_oof/{cache_name}"
+    meta_path = cache_path.with_suffix(".meta.json")
+    cur_hashes = {str(k): sha256_file(ROOT / f"runs/{args.prefix}_f{k}/weights/swa.pt") for k in folds}
+    c_lw: dict = {}
+    old_hashes: dict = {}
+    if cache_path.is_file() and meta_path.is_file():
+        old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if old_meta.get("local_geom") == local_geom and old_meta.get("img_hw") == [704, 1280]:
+            with open(cache_path, "rb") as f:
+                c_lw = pickle.load(f)
+            old_hashes = old_meta.get("ckpt_hashes", {})
+    elif args.mode == "cv5":
+        f0_path = ROOT / f"runs/{args.prefix}_oof/oof_cache_f0_swa_k200.pkl"
+        f0_meta_path = f0_path.with_suffix(".meta.json")
+        if f0_path.is_file() and f0_meta_path.is_file():
+            f0_meta = json.loads(f0_meta_path.read_text(encoding="utf-8"))
+            if f0_meta.get("local_geom") == local_geom and f0_meta.get("img_hw") == [704, 1280] and f0_meta.get("ckpt_hashes", {}).get("0") == cur_hashes["0"]:
+                with open(f0_path, "rb") as f:
+                    c_lw[0] = pickle.load(f)[0]
+                old_hashes["0"] = cur_hashes["0"]
+
     for k in folds:
-        if k not in c_lw:
+        if k not in c_lw or old_hashes.get(str(k)) != cur_hashes[str(k)]:
             vp = [Path(ln.strip()) for ln in (split_dir / f"fold_{k}/val.txt").read_text().splitlines() if ln.strip()]
             c_lw[k] = infer_lwdetr_views(ROOT / f"runs/{args.prefix}_f{k}/weights/swa.pt", vp, local_cfg, batch_size=args.batch)
+        stems_ref = [r["stem"] for r in c_coco[k]]
+        assert [r["stem"] for r in c_o365[k]] == stems_ref, f"OOF stem mismatch: obj365 fold {k}"
+        assert [r["stem"] for r in c_deim[k]] == stems_ref, f"OOF stem mismatch: deimv2 fold {k}"
+        assert [r["stem"] for r in c_lw[k]] == stems_ref, f"OOF stem mismatch: lwdetr fold {k}"
+
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(cache_path, "wb") as f:
+    tmp = cache_path.with_suffix(".pkl.tmp")
+    with open(tmp, "wb") as f:
         pickle.dump(c_lw, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(cache_path)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "mode": args.mode,
+                "folds": folds,
+                "local_cfg_sha256": local_cfg_sha,
+                "local_geom": local_geom,
+                "img_hw": [704, 1280],
+                "ckpt_hashes": cur_hashes,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     if args.mode == "fold0_gate":
         lc, lo, ld, ll = make_loc(c_coco[0]), make_loc(c_o365[0]), make_loc(c_deim[0]), make_loc(c_lw[0])
@@ -174,7 +218,7 @@ def main() -> None:
             nt = float(np.mean([m["per_class"][c]["mAP50-95"] for c in CLASS_NAMES if c != "tricycle"]))
             return m, summarize(m), round(nt, 5)
 
-        m_lw, s_lw, nt_lw = ev0([p[:100] for p in ll])
+        m_lw, s_lw, nt_lw = ev0([p[:200] for p in ll])
         _, s_3b, nt_3b = ev0([wbf_weighted([a, b, c], [1.0, 1.0, 1.25], iou_thr=0.65, max_det=200) for a, b, c in zip(lc, lo, ld)])
         print(f"[LW-DETR f0 alone ] {s_lw} | no_tri={nt_lw}", flush=True)
         print(f"[3-Fam f0 baseline] {s_3b} | no_tri={nt_3b}", flush=True)
@@ -200,7 +244,7 @@ def main() -> None:
     for k in range(5):
         ll = make_loc(c_lw[k])
         for r, p in zip(c_coco[k], ll):
-            all_lw.append({"gt": r["gt"], "gt_cls": r["gt_cls"], "tiny": r["tiny"], "pred": apply_export_postproc(p[:100], 12.0, 0.85, 100), "sub": r["sub"]})
+            all_lw.append({"gt": r["gt"], "gt_cls": r["gt_cls"], "tiny": r["tiny"], "pred": apply_export_postproc(p[:200], 12.0, 0.85, 100), "sub": r["sub"]})
     m_lw5 = compute_metrics(all_lw)
     print(f"=== LW-DETR CV5 Single-Family 2,000-img OOF: {summarize(m_lw5)} ===", flush=True)
 
