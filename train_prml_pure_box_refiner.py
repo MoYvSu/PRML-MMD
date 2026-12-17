@@ -441,6 +441,37 @@ class PureBoxRefiner(nn.Module):
         return BOX_DELTA_CLAMP * torch.tanh(self.box_head(feat))
 
 
+def forward_bucketed(
+    model: nn.Module,
+    crops: torch.Tensor,
+    geoms: torch.Tensor,
+    cls_ids: torch.Tensor,
+    buckets: tuple[int, ...] = (64, 128, 192),
+) -> torch.Tensor:
+    """Pad batch to fixed bucket size to avoid PyTorch 2.8/cuDNN 9 per-shape 12s recompilation.
+
+    Because PureBoxRefiner uses exclusively LayerNorm/GroupNorm (zero BatchNorm), padding
+    extra rows and slicing out[:n] is mathematically exact in both forward and backward.
+    """
+    n = int(crops.shape[0])
+    if n == 0:
+        return crops.new_zeros((0, 4))
+    target = next((b for b in buckets if b >= n), n)
+    if target == n:
+        return model(crops, geoms, cls_ids)
+    pad = target - n
+    c_pad = crops.new_zeros((pad,) + tuple(crops.shape[1:]))
+    c_pad[:, 6, 42:182, 42:182] = 1.0  # valid non-empty mask on dummy rows
+    g_pad = geoms.new_zeros((pad,) + tuple(geoms.shape[1:]))
+    cl_pad = cls_ids.new_zeros((pad,))
+    out = model(
+        torch.cat([crops, c_pad], dim=0),
+        torch.cat([geoms, g_pad], dim=0),
+        torch.cat([cls_ids, cl_pad], dim=0),
+    )
+    return out[:n]
+
+
 def compute_pure_box_loss(delta: torch.Tensor, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, float]]:
     prop_b = batch["prop_boxes"].float()
     gt_b = batch["gt_boxes"].float()
@@ -507,9 +538,9 @@ def predict_box_records(
             geoms_g = batch["geoms"][s:e].cuda(non_blocking=True)
             cls_g = batch["cls_ids"][s:e].cuda(non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                d1 = model(crops_g, geoms_g, cls_g).float()
+                d1 = forward_bucketed(model, crops_g, geoms_g, cls_g).float()
                 if use_hflip_tta:
-                    d2 = model(torch.flip(crops_g, dims=[-1]), geoms_g, cls_g).float()
+                    d2 = forward_bucketed(model, torch.flip(crops_g, dims=[-1]), geoms_g, cls_g).float()
                     d2_unflip = torch.stack([-d2[:, 2], d2[:, 1], -d2[:, 0], d2[:, 3]], dim=-1)
                     d1 = 0.5 * (d1 + d2_unflip)
             chunks.append(d1.detach().cpu().numpy())
@@ -706,7 +737,7 @@ def train_one_fold(
                 "delta_tgt": batch["delta_tgt"].cuda(non_blocking=True),
             }
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                delta = model(crops_g, geoms_g, cls_g)
+                delta = forward_bucketed(model, crops_g, geoms_g, cls_g)
                 loss, st = compute_pure_box_loss(delta, batch_g)
 
             (loss / float(grad_accum)).backward()
@@ -858,7 +889,7 @@ def run_dry_run(run_root: Path, backbone_name: str = "convnext_small", top_k: in
     assert float(model.features[0][0].aux_conv.weight.detach().abs().max()) == 0.0, "aux_conv not zero-init!"
     assert float(model.box_head[-1].weight.detach().abs().max()) < 0.01, "box_head not near-zero init!"
 
-    bs = img_batch * 46  # exact hard upper bound: img_batch * (30 real_pos + 16 jitter)
+    bs = 192  # exact top bucket size (hard upper bound >= img_batch * 46 = 184)
     torch.cuda.reset_peak_memory_stats()
     crops_t = torch.randn(bs, 7, CROP_SIZE, CROP_SIZE, device="cuda")
     crops_t[:, 6] = 0.0
